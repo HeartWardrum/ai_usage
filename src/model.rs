@@ -1,0 +1,271 @@
+use chrono::{DateTime, Duration, Local, Utc};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderId {
+    Antigravity,
+    Codex,
+}
+
+impl ProviderId {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Antigravity => "AG",
+            Self::Codex => "CX",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::Codex => "Codex (ChatGPT)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderStatus {
+    Loading,
+    Ok,
+    NotInstalled(String),
+    AuthRequired(String),
+    Error(String),
+}
+
+impl ProviderStatus {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok)
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Loading => Some("Refreshing..."),
+            Self::Ok => None,
+            Self::NotInstalled(msg) | Self::AuthRequired(msg) | Self::Error(msg) => {
+                Some(msg.as_str())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowQuota {
+    pub label: String,
+    /// Remaining quota in 0.0..=100.0
+    pub remaining_percent: f32,
+    pub reset_at: Option<DateTime<Utc>>,
+}
+
+impl WindowQuota {
+    pub fn new(label: impl Into<String>, remaining_percent: f32, reset_at: Option<DateTime<Utc>>) -> Self {
+        Self {
+            label: label.into(),
+            remaining_percent: remaining_percent.clamp(0.0, 100.0),
+            reset_at,
+        }
+    }
+
+    pub fn display_percent(&self, show_used: bool) -> f32 {
+        if show_used {
+            (100.0 - self.remaining_percent).clamp(0.0, 100.0)
+        } else {
+            self.remaining_percent
+        }
+    }
+
+    pub fn countdown_text(&self) -> String {
+        let Some(reset) = self.reset_at else {
+            return String::new();
+        };
+        // Ignore epoch placeholders like 1970-01-01T00:00:00Z
+        if reset.timestamp() <= 86_400 {
+            return String::new();
+        }
+        let now = Utc::now();
+        let diff = reset.signed_duration_since(now);
+        if diff.num_seconds() <= 0 {
+            return "Resetting".to_string();
+        }
+        let total_mins = diff.num_minutes();
+        if total_mins < 1 {
+            return "<1m".to_string();
+        }
+        let days = total_mins / (24 * 60);
+        let hours = (total_mins % (24 * 60)) / 60;
+        let mins = total_mins % 60;
+        if days > 0 {
+            format!("{}d {}h", days, hours)
+        } else if hours > 0 {
+            format!("{}h {}m", hours, mins)
+        } else {
+            format!("{}m", mins)
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct SubPoolQuota {
+    pub name: String,
+    pub remaining_percent: f32,
+    pub reset_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderQuota {
+    pub id: ProviderId,
+    pub status: ProviderStatus,
+    pub five_hour: Option<WindowQuota>,
+    pub weekly: Option<WindowQuota>,
+    pub sub_pools: Vec<SubPoolQuota>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+impl ProviderQuota {
+    pub fn loading(id: ProviderId) -> Self {
+        Self {
+            id,
+            status: ProviderStatus::Loading,
+            five_hour: None,
+            weekly: None,
+            sub_pools: Vec::new(),
+            updated_at: None,
+        }
+    }
+
+    pub fn not_installed(id: ProviderId, msg: impl Into<String>) -> Self {
+        Self {
+            id,
+            status: ProviderStatus::NotInstalled(msg.into()),
+            five_hour: None,
+            weekly: None,
+            sub_pools: Vec::new(),
+            updated_at: Some(Utc::now()),
+        }
+    }
+
+    pub fn auth_required(id: ProviderId, msg: impl Into<String>) -> Self {
+        Self {
+            id,
+            status: ProviderStatus::AuthRequired(msg.into()),
+            five_hour: None,
+            weekly: None,
+            sub_pools: Vec::new(),
+            updated_at: Some(Utc::now()),
+        }
+    }
+
+    pub fn error(id: ProviderId, msg: impl Into<String>) -> Self {
+        Self {
+            id,
+            status: ProviderStatus::Error(msg.into()),
+            five_hour: None,
+            weekly: None,
+            sub_pools: Vec::new(),
+            updated_at: Some(Utc::now()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QuotaSnapshot {
+    pub antigravity: ProviderQuota,
+    pub codex: ProviderQuota,
+    pub is_demo: bool,
+}
+
+impl QuotaSnapshot {
+    pub fn initial() -> Self {
+        Self {
+            antigravity: ProviderQuota::loading(ProviderId::Antigravity),
+            codex: ProviderQuota::loading(ProviderId::Codex),
+            is_demo: false,
+        }
+    }
+
+    pub fn demo() -> Self {
+        let now = Utc::now();
+        Self {
+            antigravity: ProviderQuota {
+                id: ProviderId::Antigravity,
+                status: ProviderStatus::Ok,
+                five_hour: Some(WindowQuota::new(
+                    "5h Window",
+                    78.0,
+                    Some(now + Duration::minutes(142)),
+                )),
+                weekly: Some(WindowQuota::new(
+                    "Weekly",
+                    64.0,
+                    Some(now + Duration::hours(76)),
+                )),
+                sub_pools: vec![
+                    SubPoolQuota {
+                        name: "Gemini 4 Pool".to_string(),
+                        remaining_percent: 78.0,
+                        reset_at: Some(now + Duration::minutes(142)),
+                    },
+                    SubPoolQuota {
+                        name: "Claude / 3P Pool".to_string(),
+                        remaining_percent: 52.0,
+                        reset_at: Some(now + Duration::minutes(198)),
+                    },
+                ],
+                updated_at: Some(now),
+            },
+            codex: ProviderQuota {
+                id: ProviderId::Codex,
+                status: ProviderStatus::Ok,
+                five_hour: Some(WindowQuota::new(
+                    "5h Window",
+                    28.0,
+                    Some(now + Duration::minutes(68)),
+                )),
+                weekly: Some(WindowQuota::new(
+                    "Weekly",
+                    85.0,
+                    Some(now + Duration::hours(114)),
+                )),
+                sub_pools: Vec::new(),
+                updated_at: Some(now),
+            },
+            is_demo: true,
+        }
+    }
+
+    pub fn tray_tooltip(&self, show_used: bool) -> String {
+        let fmt_provider = |p: &ProviderQuota| -> String {
+            if !p.status.is_ok() {
+                return format!("{}: {}", p.id.short_label(), p.status.message().unwrap_or("--"));
+            }
+            let h5 = p
+                .five_hour
+                .as_ref()
+                .map(|w| format!("{:.0}%", w.display_percent(show_used)))
+                .unwrap_or_else(|| "--".to_string());
+            let wk = p
+                .weekly
+                .as_ref()
+                .map(|w| format!("{:.0}%", w.display_percent(show_used)))
+                .unwrap_or_else(|| "--".to_string());
+            format!("{}: 5h {} | W {}", p.id.short_label(), h5, wk)
+        };
+        let suffix = if self.is_demo { " [Demo]" } else { "" };
+        format!(
+            "AI Usage Bar{}\n{}\n{}",
+            suffix,
+            fmt_provider(&self.antigravity),
+            fmt_provider(&self.codex)
+        )
+    }
+
+    pub fn last_updated_local_text(&self) -> String {
+        let ts = self.antigravity.updated_at.or(self.codex.updated_at);
+        match ts {
+            Some(dt) => {
+                let local: DateTime<Local> = dt.into();
+                format!("Updated {}", local.format("%H:%M:%S"))
+            }
+            None => "Not updated yet".to_string(),
+        }
+    }
+}
