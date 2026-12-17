@@ -3,7 +3,7 @@ use crate::providers::{build_hidden_command, find_executable};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -49,7 +49,77 @@ pub fn find_codex_executable() -> Option<PathBuf> {
         extras.push(profile.join(".cargo").join("bin").join("codex.exe"));
         extras.push(profile.join(".local").join("bin").join("codex.exe"));
     }
-    find_executable(&["codex.exe", "codex.cmd"], &extras)
+    let found = find_executable(&["codex.exe", "codex.cmd"], &extras)?;
+    Some(resolve_native_codex_exe(&found).unwrap_or(found))
+}
+
+/// If `exe` is an npm `.cmd`/`.bat` wrapper (e.g. `codex.cmd`), resolve it to the
+/// underlying native `codex.exe` binary. Running the native binary directly avoids
+/// spawning `cmd.exe -> node.exe -> codex.exe`, where `codex.js` spawns `codex.exe`
+/// without `windowsHide: true` and flashes a visible console window on Windows.
+fn resolve_native_codex_exe(exe: &Path) -> Option<PathBuf> {
+    let is_batch = exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+        .unwrap_or(false);
+    if !is_batch {
+        return None;
+    }
+
+    let base_dir = exe.parent()?;
+    let node_modules = base_dir.join("node_modules");
+
+    let targets: &[(&str, &str)] = if cfg!(target_arch = "aarch64") {
+        &[
+            ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+            ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+        ]
+    } else {
+        &[
+            ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+            ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+        ]
+    };
+
+    for (pkg, triple) in targets {
+        let candidates = [
+            // Nested optionalDependency under @openai/codex
+            node_modules
+                .join("@openai")
+                .join("codex")
+                .join("node_modules")
+                .join("@openai")
+                .join(pkg)
+                .join("vendor")
+                .join(triple)
+                .join("bin")
+                .join("codex.exe"),
+            // Hoisted optionalDependency under top-level node_modules/@openai
+            node_modules
+                .join("@openai")
+                .join(pkg)
+                .join("vendor")
+                .join(triple)
+                .join("bin")
+                .join("codex.exe"),
+            // Legacy vendor layout directly inside @openai/codex
+            node_modules
+                .join("@openai")
+                .join("codex")
+                .join("vendor")
+                .join(triple)
+                .join("bin")
+                .join("codex.exe"),
+        ];
+        for candidate in candidates {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
 }
 
 fn query_codex_rate_limits(exe: &PathBuf) -> Result<Value, String> {
@@ -278,5 +348,36 @@ mod tests {
         assert!(parsed.status.is_ok());
         assert_eq!(parsed.five_hour.as_ref().unwrap().remaining_percent, 28.0);
         assert_eq!(parsed.weekly.as_ref().unwrap().remaining_percent, 85.0);
+    }
+
+    #[test]
+    fn resolves_native_codex_exe_from_npm_cmd() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ai_usage_codex_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let cmd_path = tmp.join("codex.cmd");
+        let native_exe = tmp
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("node_modules")
+            .join("@openai")
+            .join("codex-win32-x64")
+            .join("vendor")
+            .join("x86_64-pc-windows-msvc")
+            .join("bin")
+            .join("codex.exe");
+
+        std::fs::create_dir_all(native_exe.parent().unwrap()).unwrap();
+        std::fs::write(&cmd_path, "@echo off").unwrap();
+        std::fs::write(&native_exe, "").unwrap();
+
+        assert_eq!(resolve_native_codex_exe(&cmd_path), Some(native_exe.clone()));
+        assert_eq!(resolve_native_codex_exe(&native_exe), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
