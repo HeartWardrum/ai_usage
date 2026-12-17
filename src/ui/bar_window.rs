@@ -3,7 +3,7 @@ use crate::model::{ProviderQuota, QuotaSnapshot};
 use crate::theme::ThemePalette;
 use crate::ui::popup_window::PopupWindow;
 use crate::ui::setup_window::{self, SetupWindow};
-use crate::ui::taskbar::{self, OverlayControl};
+use crate::ui::taskbar::{self, OverlayControl, ZOrderHooks};
 use crate::ui::tray::{self, MenuAction};
 use crate::ui::{
     apply_win11_corners, draw_battery_gauge, draw_provider_icon, draw_rounded_rect, draw_text,
@@ -59,6 +59,7 @@ struct BarState {
     fmt_msg: IDWriteTextFormat,
     shared: Arc<SharedAppState>,
     overlay: OverlayControl,
+    _zorder_hooks: ZOrderHooks,
     popup: RefCell<Option<PopupWindow>>,
     setup: RefCell<Option<SetupWindow>>,
     drag_active: RefCell<bool>,
@@ -162,6 +163,8 @@ pub fn create_bar_window(
         stop: Arc::new(AtomicBool::new(false)),
     };
 
+    let zorder_hooks = ZOrderHooks::install(hwnd, initial_show_bar);
+
     let state = Box::new(BarState {
         hwnd,
         d2d,
@@ -172,6 +175,7 @@ pub fn create_bar_window(
         fmt_msg,
         shared: shared.clone(),
         overlay: overlay.clone(),
+        _zorder_hooks: zorder_hooks,
         popup: RefCell::new(None),
         setup: RefCell::new(None),
         drag_active: RefCell::new(false),

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use windows::core::PCWSTR;
@@ -6,20 +6,101 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect, IsWindowVisible,
-    SetWindowPos, ShowWindowAsync, GW_HWNDPREV, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+    SetWindowPos, ShowWindowAsync, EVENT_OBJECT_REORDER, EVENT_SYSTEM_CAPTUREEND,
+    EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_FOREGROUND, GW_HWNDPREV, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS,
 };
 
-const CHECK_INTERVAL: Duration = Duration::from_millis(400);
+const CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const MIN_EXPOSED_THICKNESS: i32 = 8;
 const FULLSCREEN_TOLERANCE: i32 = 2;
 const MAX_Z_ORDER_STEPS: usize = 4_096;
+
+static HOOK_BAR_HWND: AtomicIsize = AtomicIsize::new(0);
+static HOOK_BAR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static HOOK_BAR_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub struct ZOrderHooks {
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+impl ZOrderHooks {
+    /// Install out-of-context WinEvent hooks on the UI thread to immediately
+    /// restore our overlay bar above `Shell_TrayWnd` whenever the user clicks
+    /// the taskbar, Start button, or switches windows (eliminating 400ms flicker).
+    pub fn install(bar_hwnd: HWND, enabled: bool) -> Self {
+        HOOK_BAR_HWND.store(bar_hwnd.0 as isize, Ordering::SeqCst);
+        HOOK_BAR_ENABLED.store(enabled, Ordering::SeqCst);
+        HOOK_BAR_HIDDEN.store(false, Ordering::SeqCst);
+
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let mut hooks = Vec::new();
+        let ranges = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTUREEND),
+            (EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER),
+        ];
+        unsafe {
+            for (min_ev, max_ev) in ranges {
+                let h = SetWinEventHook(min_ev, max_ev, None, Some(win_event_proc), 0, 0, flags);
+                if !h.0.is_null() {
+                    hooks.push(h);
+                }
+            }
+        }
+        Self { hooks }
+    }
+}
+
+impl Drop for ZOrderHooks {
+    fn drop(&mut self) {
+        HOOK_BAR_HWND.store(0, Ordering::SeqCst);
+        unsafe {
+            for h in self.hooks.drain(..) {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    // For EVENT_OBJECT_REORDER, only react to top-level window reordering (OBJID_WINDOW == 0).
+    if event == EVENT_OBJECT_REORDER && id_object != 0 {
+        return;
+    }
+    if !HOOK_BAR_ENABLED.load(Ordering::Relaxed) || HOOK_BAR_HIDDEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let bar_raw = HOOK_BAR_HWND.load(Ordering::Relaxed);
+    if bar_raw == 0 {
+        return;
+    }
+    let bar_hwnd = HWND(bar_raw as *mut std::ffi::c_void);
+    if hwnd == bar_hwnd || !IsWindowVisible(bar_hwnd).as_bool() {
+        return;
+    }
+    let Some(tb) = find_primary_taskbar() else {
+        return;
+    };
+    if !window_is_above(bar_hwnd, tb.hwnd) {
+        raise_without_activation(bar_hwnd);
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct TaskbarInfo {
@@ -108,17 +189,20 @@ pub fn spawn_overlay_watcher(ctrl: OverlayControl) {
                 continue;
             }
 
-            if !ctrl.enabled.load(Ordering::Relaxed) {
+            let enabled = ctrl.enabled.load(Ordering::Relaxed);
+            HOOK_BAR_ENABLED.store(enabled, Ordering::Relaxed);
+            if !enabled {
                 if !hidden {
                     set_visible_no_activate(hwnd, false);
                     hidden = true;
+                    HOOK_BAR_HIDDEN.store(true, Ordering::Relaxed);
                 }
                 std::thread::sleep(CHECK_INTERVAL);
                 continue;
             }
 
-            // Do not fight the user while dragging.
-            if ctrl.dragging.load(Ordering::Relaxed) || left_button_down() {
+            // Do not fight the user while dragging our own bar.
+            if ctrl.dragging.load(Ordering::Relaxed) {
                 std::thread::sleep(CHECK_INTERVAL);
                 continue;
             }
@@ -137,11 +221,13 @@ pub fn spawn_overlay_watcher(ctrl: OverlayControl) {
                 if !hidden {
                     set_visible_no_activate(hwnd, false);
                     hidden = true;
+                    HOOK_BAR_HIDDEN.store(true, Ordering::Relaxed);
                 }
             } else {
                 if hidden {
                     set_visible_no_activate(hwnd, true);
                     hidden = false;
+                    HOOK_BAR_HIDDEN.store(false, Ordering::Relaxed);
                 }
 
                 // Keep aligned to taskbar geometry (handles resolution / DPI / taskbar changes).
@@ -251,7 +337,12 @@ fn foreground_covers_primary_monitor(fg: HWND, own: HWND, tb: &TaskbarInfo) -> b
             || name == "WorkerW"
             || name == "Shell_TrayWnd"
             || name == "Shell_SecondaryTrayWnd"
+            || name == "Windows.UI.Core.CoreWindow"
+            || name == "XamlExplorerHostIslandWindow"
+            || name == "NotifyIconOverflowWindow"
+            || name == "TopLevelWindowForOverflowXamlIsland"
             || name == "AiUsageBarPopupFlyout"
+            || name == "AiUsageBarSetupGuide"
         {
             return false;
         }
@@ -280,10 +371,6 @@ fn window_is_above(upper: HWND, lower: HWND) -> bool {
         cur = unsafe { GetWindow(cur, GW_HWNDPREV) }.unwrap_or_default();
     }
     false
-}
-
-fn left_button_down() -> bool {
-    unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
 }
 
 fn set_visible_no_activate(hwnd: HWND, visible: bool) {
