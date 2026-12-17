@@ -2,6 +2,10 @@
 
 轻量级 Windows 11 任务栏 AI 额度监控小工具，在任务栏直接显示 **Antigravity** 和 **Codex (ChatGPT)** 的 **5 小时 / 每周额度**、小电池电量条及**下次刷新时间**。
 
+## 展示
+
+![image-20261217111137173](README.assets/image-20261217111137173.png)
+
 ## 快速上手
 
 1. **直接运行**：双击 `ai-usage-bar.exe`。
