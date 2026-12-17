@@ -1,5 +1,6 @@
 pub mod bar_window;
 pub mod popup_window;
+pub mod setup_window;
 pub mod taskbar;
 pub mod tray;
 

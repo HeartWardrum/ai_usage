@@ -25,6 +25,8 @@ pub struct AppConfig {
     pub refresh_interval_secs: u64,
     /// Demo mode for previewing UI without signed-in CLIs.
     pub demo_mode: bool,
+    /// User chose to skip the startup CLI installation guide.
+    pub setup_skipped: bool,
 }
 
 impl Default for AppConfig {
@@ -36,6 +38,7 @@ impl Default for AppConfig {
             show_used_percent: false,
             refresh_interval_secs: 180,
             demo_mode: false,
+            setup_skipped: false,
         }
     }
 }

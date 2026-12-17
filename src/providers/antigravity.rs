@@ -39,7 +39,7 @@ pub fn fetch() -> ProviderQuota {
     }
 }
 
-fn find_agy_executable() -> Option<PathBuf> {
+pub fn find_agy_executable() -> Option<PathBuf> {
     let mut extras = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         extras.push(local.join("agy").join("bin").join("agy.exe"));

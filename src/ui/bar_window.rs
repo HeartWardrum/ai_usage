@@ -2,6 +2,7 @@ use crate::config::{self, AppConfig};
 use crate::model::{ProviderQuota, QuotaSnapshot};
 use crate::theme::ThemePalette;
 use crate::ui::popup_window::PopupWindow;
+use crate::ui::setup_window::{self, SetupWindow};
 use crate::ui::taskbar::{self, OverlayControl};
 use crate::ui::tray::{self, MenuAction};
 use crate::ui::{
@@ -59,6 +60,7 @@ struct BarState {
     shared: Arc<SharedAppState>,
     overlay: OverlayControl,
     popup: RefCell<Option<PopupWindow>>,
+    setup: RefCell<Option<SetupWindow>>,
     drag_active: RefCell<bool>,
     drag_moved: RefCell<bool>,
     drag_start_cursor: RefCell<POINT>,
@@ -67,6 +69,7 @@ struct BarState {
 
 pub fn create_bar_window(
     shared: Arc<SharedAppState>,
+    force_setup: bool,
 ) -> windows::core::Result<(HWND, OverlayControl)> {
     let class_name = to_wide("AiUsageBarTaskbarOverlay");
     let hinstance = unsafe { GetModuleHandleW(None)? };
@@ -170,6 +173,7 @@ pub fn create_bar_window(
         shared: shared.clone(),
         overlay: overlay.clone(),
         popup: RefCell::new(None),
+        setup: RefCell::new(None),
         drag_active: RefCell::new(false),
         drag_moved: RefCell::new(false),
         drag_start_cursor: RefCell::new(POINT::default()),
@@ -203,7 +207,21 @@ pub fn create_bar_window(
     taskbar::spawn_overlay_watcher(overlay.clone());
 
     // Trigger initial background fetch immediately
-    trigger_background_refresh(hwnd, shared);
+    trigger_background_refresh(hwnd, shared.clone());
+
+    // Open CLI onboarding guide if requested or if a CLI is missing and not skipped.
+    let should_show_setup = {
+        let cfg = shared.config.lock().unwrap();
+        force_setup || (!cfg.demo_mode && !cfg.setup_skipped && setup_window::needs_cli_setup())
+    };
+    if should_show_setup {
+        unsafe {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BarState;
+            if !ptr.is_null() {
+                (*ptr).open_setup_guide();
+            }
+        }
+    }
 
     Ok((hwnd, overlay))
 }
@@ -472,6 +490,24 @@ impl BarState {
         }
     }
 
+    fn open_setup_guide(&self) {
+        let mut slot = self.setup.borrow_mut();
+        if slot.is_none() {
+            if let Ok(s) = SetupWindow::create(self.hwnd, self.shared.clone()) {
+                *slot = Some(s);
+            }
+        }
+        if let Some(setup) = slot.as_ref() {
+            setup.show_centered();
+        }
+    }
+
+    fn refresh_setup_if_visible(&self) {
+        if let Some(setup) = self.setup.borrow().as_ref() {
+            setup.invalidate();
+        }
+    }
+
     fn handle_menu(&self) {
         let cfg = self.shared.config.lock().unwrap().clone();
         let autostart = config::is_autostart_enabled();
@@ -489,6 +525,9 @@ impl BarState {
         match action {
             MenuAction::Refresh => {
                 trigger_background_refresh(self.hwnd, self.shared.clone());
+            }
+            MenuAction::OpenSetupGuide => {
+                self.open_setup_guide();
             }
             MenuAction::ToggleTaskbarBar => {
                 let mut c = self.shared.config.lock().unwrap();
@@ -596,6 +635,7 @@ unsafe extern "system" fn bar_wnd_proc(
         WM_SETTINGCHANGE => {
             let _ = InvalidateRect(hwnd, None, false);
             state.refresh_popup_if_visible();
+            state.refresh_setup_if_visible();
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
@@ -710,6 +750,9 @@ unsafe extern "system" fn bar_wnd_proc(
             tray::remove_tray_icon(hwnd);
             if let Some(popup) = state.popup.borrow_mut().take() {
                 popup.destroy();
+            }
+            if let Some(setup) = state.setup.borrow_mut().take() {
+                setup.destroy();
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));

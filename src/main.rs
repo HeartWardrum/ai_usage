@@ -43,6 +43,7 @@ fn main() {
     if std::env::args().any(|a| a == "--demo") {
         cfg.demo_mode = true;
     }
+    let force_setup = std::env::args().any(|a| a == "--setup");
 
     let shared = Arc::new(SharedAppState {
         snapshot: Mutex::new(QuotaSnapshot::initial()),
@@ -50,7 +51,7 @@ fn main() {
         refreshing: AtomicBool::new(false),
     });
 
-    if let Ok((_hwnd, _overlay)) = create_bar_window(shared) {
+    if let Ok((_hwnd, _overlay)) = create_bar_window(shared, force_setup) {
         unsafe {
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {

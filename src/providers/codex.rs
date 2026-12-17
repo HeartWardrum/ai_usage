@@ -39,7 +39,7 @@ pub fn fetch() -> ProviderQuota {
     }
 }
 
-fn find_codex_executable() -> Option<PathBuf> {
+pub fn find_codex_executable() -> Option<PathBuf> {
     let mut extras = Vec::new();
     if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
         extras.push(appdata.join("npm").join("codex.cmd"));

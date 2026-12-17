@@ -20,10 +20,12 @@ const CMD_TOGGLE_LOCK: u32 = 104;
 const CMD_TOGGLE_DEMO: u32 = 105;
 const CMD_TOGGLE_AUTOSTART: u32 = 106;
 const CMD_EXIT: u32 = 107;
+const CMD_OPEN_SETUP: u32 = 108;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     Refresh,
+    OpenSetupGuide,
     ToggleTaskbarBar,
     ToggleShowUsed,
     ToggleLock,
@@ -102,6 +104,12 @@ pub fn show_context_menu(
             CMD_REFRESH as usize,
             PCWSTR(to_wide("立即刷新").as_ptr()),
         );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            CMD_OPEN_SETUP as usize,
+            PCWSTR(to_wide("CLI 安装引导...").as_ptr()),
+        );
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
         let _ = AppendMenuW(
@@ -161,6 +169,7 @@ pub fn show_context_menu(
 
         match cmd.0 as u32 {
             CMD_REFRESH => Some(MenuAction::Refresh),
+            CMD_OPEN_SETUP => Some(MenuAction::OpenSetupGuide),
             CMD_TOGGLE_BAR => Some(MenuAction::ToggleTaskbarBar),
             CMD_TOGGLE_USED => Some(MenuAction::ToggleShowUsed),
             CMD_TOGGLE_LOCK => Some(MenuAction::ToggleLock),
