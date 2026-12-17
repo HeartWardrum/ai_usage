@@ -12,7 +12,7 @@ pub fn fetch() -> ProviderQuota {
     let Some(exe) = find_agy_executable() else {
         return ProviderQuota::not_installed(
             ProviderId::Antigravity,
-            "Install Antigravity CLI (`agy`) and run `agy` to sign in",
+            "请先安装 Antigravity CLI (agy) 并运行 agy 登录",
         );
     };
 
@@ -30,7 +30,7 @@ pub fn fetch() -> ProviderQuota {
             {
                 ProviderQuota::auth_required(
                     ProviderId::Antigravity,
-                    "Run `agy` in terminal to sign in",
+                    "请在终端运行 agy 完成登录",
                 )
             } else {
                 ProviderQuota::error(ProviderId::Antigravity, err)
@@ -42,6 +42,8 @@ pub fn fetch() -> ProviderQuota {
 fn find_agy_executable() -> Option<PathBuf> {
     let mut extras = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        extras.push(local.join("agy").join("bin").join("agy.exe"));
+        extras.push(local.join("agy").join("agy.exe"));
         extras.push(local.join("Programs").join("antigravity").join("agy.exe"));
         extras.push(local.join("Programs").join("antigravity").join("bin").join("agy.exe"));
         extras.push(local.join("antigravity").join("bin").join("agy.exe"));
@@ -220,9 +222,9 @@ pub fn parse_agy_json(raw: &str) -> ProviderQuota {
             let is_weekly = classify_is_weekly(&window_hint, reset_at);
 
             if is_weekly {
-                update_min_window(&mut weekly, "Weekly", remaining_pct, reset_at);
+                update_min_window(&mut weekly, "每周额度", remaining_pct, reset_at);
             } else {
-                update_min_window(&mut five_hour, "5h Window", remaining_pct, reset_at);
+                update_min_window(&mut five_hour, "5小时额度", remaining_pct, reset_at);
                 match group_lowest_5h {
                     Some((prev, _)) if remaining_pct >= prev => {}
                     _ => group_lowest_5h = Some((remaining_pct, reset_at)),

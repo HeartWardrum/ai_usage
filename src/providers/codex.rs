@@ -14,7 +14,7 @@ pub fn fetch() -> ProviderQuota {
     let Some(exe) = find_codex_executable() else {
         return ProviderQuota::not_installed(
             ProviderId::Codex,
-            "Install OpenAI Codex CLI (`npm i -g @openai/codex`) and sign in",
+            "请先安装 Codex CLI 并运行 codex login 登录",
         );
     };
 
@@ -30,7 +30,7 @@ pub fn fetch() -> ProviderQuota {
             {
                 ProviderQuota::auth_required(
                     ProviderId::Codex,
-                    "Run `codex login` in terminal to sign in",
+                    "请在终端运行 codex login 完成登录",
                 )
             } else {
                 ProviderQuota::error(ProviderId::Codex, err)
@@ -174,13 +174,13 @@ pub fn parse_codex_response(msg: &Value) -> ProviderQuota {
         );
     };
 
-    let five_hour = rl.get("primary").and_then(|b| parse_bucket(b, "5h Window"));
-    let weekly = rl.get("secondary").and_then(|b| parse_bucket(b, "Weekly"));
+    let five_hour = rl.get("primary").and_then(|b| parse_bucket(b, "5小时额度"));
+    let weekly = rl.get("secondary").and_then(|b| parse_bucket(b, "每周额度"));
 
     if five_hour.is_none() && weekly.is_none() {
         return ProviderQuota::auth_required(
             ProviderId::Codex,
-            "No active ChatGPT/Codex quota windows (check `codex login`)",
+            "未获取到 Codex 额度，请检查 codex login 登录状态",
         );
     }
 
@@ -237,9 +237,9 @@ fn parse_bucket(bucket: &Value, default_label: &str) -> Option<WindowQuota> {
         .and_then(|v| v.as_i64())
         .map(|mins| {
             if mins >= 60 * 24 {
-                format!("{}d Window", mins / (60 * 24))
+                format!("{}天额度", mins / (60 * 24))
             } else if mins >= 60 {
-                format!("{}h Window", mins / 60)
+                format!("{}小时额度", mins / 60)
             } else {
                 default_label.to_string()
             }

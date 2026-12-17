@@ -5,8 +5,9 @@ use crate::ui::popup_window::PopupWindow;
 use crate::ui::taskbar::{self, OverlayControl};
 use crate::ui::tray::{self, MenuAction};
 use crate::ui::{
-    apply_win11_corners, draw_rounded_rect, draw_text, fill_rounded_rect, to_wide,
-    window_dpi_scale, D2DContext, WM_APP_DATA_UPDATED, WM_APP_REFRESH_REQUEST, WM_APP_TRAY,
+    apply_win11_corners, draw_battery_gauge, draw_provider_icon, draw_rounded_rect, draw_text,
+    to_wide, window_dpi_scale, D2DContext, WM_APP_DATA_UPDATED, WM_APP_REFRESH_REQUEST,
+    WM_APP_TRAY,
 };
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -16,8 +17,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextFormat, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    IDWriteTextFormat, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows::Win32::Graphics::Dwm::DWMWCP_ROUNDSMALL;
@@ -35,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_POPUP,
 };
 
-pub const BAR_WIDTH_DIP: i32 = 192;
+pub const BAR_WIDTH_DIP: i32 = 282;
 pub const BAR_HEIGHT_DIP: i32 = 38;
 
 const TIMER_REFRESH: usize = 1;
@@ -51,9 +52,9 @@ struct BarState {
     hwnd: HWND,
     d2d: D2DContext,
     rt: RefCell<Option<ID2D1HwndRenderTarget>>,
-    fmt_badge: IDWriteTextFormat,
     fmt_label: IDWriteTextFormat,
     fmt_pct: IDWriteTextFormat,
+    fmt_reset: IDWriteTextFormat,
     fmt_msg: IDWriteTextFormat,
     shared: Arc<SharedAppState>,
     overlay: OverlayControl,
@@ -121,29 +122,29 @@ pub fn create_bar_window(
     apply_win11_corners(hwnd, DWMWCP_ROUNDSMALL);
 
     let d2d = D2DContext::new()?;
-    let fmt_badge = d2d.create_text_format(
-        "Segoe UI",
-        9.5,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    )?;
     let fmt_label = d2d.create_text_format(
-        "Segoe UI",
+        "Microsoft YaHei UI",
         9.0,
         DWRITE_FONT_WEIGHT_MEDIUM,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     )?;
     let fmt_pct = d2d.create_text_format(
-        "Segoe UI",
+        "Microsoft YaHei UI",
         9.5,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         DWRITE_TEXT_ALIGNMENT_TRAILING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     )?;
+    let fmt_reset = d2d.create_text_format(
+        "Microsoft YaHei UI",
+        8.5,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    )?;
     let fmt_msg = d2d.create_text_format(
-        "Segoe UI",
+        "Microsoft YaHei UI",
         9.5,
         DWRITE_FONT_WEIGHT_MEDIUM,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -162,9 +163,9 @@ pub fn create_bar_window(
         hwnd,
         d2d,
         rt: RefCell::new(None),
-        fmt_badge,
         fmt_label,
         fmt_pct,
+        fmt_reset,
         fmt_msg,
         shared: shared.clone(),
         overlay: overlay.clone(),
@@ -304,33 +305,32 @@ impl BarState {
         palette: &ThemePalette,
         show_used: bool,
     ) {
-        // Left compact provider badge (AG / CX)
-        fill_rounded_rect(rt, 6.0, y + 1.5, 26.0, y + row_h - 1.5, 3.0, badge_color);
-        let badge_text_color = crate::theme::rgba(16, 18, 22, 1.0);
-        draw_text(
+        // Left provider vector icon (14x14 DIP)
+        let icon_size = 13.5;
+        let icon_y = y + (row_h - icon_size) / 2.0;
+        draw_provider_icon(
+            &self.d2d.d2d_factory,
             rt,
-            provider.id.short_label(),
-            &self.fmt_badge,
-            6.0,
-            y,
-            26.0,
-            y + row_h,
-            badge_text_color,
+            provider.id,
+            7.0,
+            icon_y,
+            icon_size,
+            badge_color,
         );
 
         if !provider.status.is_ok() {
             let short_status = match &provider.status {
-                crate::model::ProviderStatus::Loading => "Loading...",
-                crate::model::ProviderStatus::NotInstalled(_) => "CLI not installed",
-                crate::model::ProviderStatus::AuthRequired(_) => "Sign in required",
-                crate::model::ProviderStatus::Error(_) => "Unavailable",
+                crate::model::ProviderStatus::Loading => "加载中...",
+                crate::model::ProviderStatus::NotInstalled(_) => "未安装 CLI",
+                crate::model::ProviderStatus::AuthRequired(_) => "需要登录",
+                crate::model::ProviderStatus::Error(_) => "暂不可用",
                 crate::model::ProviderStatus::Ok => "",
             };
             draw_text(
                 rt,
                 short_status,
                 &self.fmt_msg,
-                32.0,
+                26.0,
                 y,
                 BAR_WIDTH_DIP as f32 - 6.0,
                 y + row_h,
@@ -342,21 +342,22 @@ impl BarState {
         // Segment 1: 5h window
         draw_text(
             rt,
-            "5h",
+            "5时",
             &self.fmt_label,
-            31.0,
+            26.0,
             y,
-            45.0,
+            42.0,
             y + row_h,
             palette.text_secondary,
         );
         self.draw_mini_bar_and_pct(
             rt,
             provider.five_hour.as_ref(),
-            46.0,
+            43.0,
             y,
             row_h,
             34.0,
+            30.0,
             palette,
             show_used,
         );
@@ -364,21 +365,22 @@ impl BarState {
         // Segment 2: Weekly window
         draw_text(
             rt,
-            "W",
+            "周",
             &self.fmt_label,
-            114.0,
+            143.0,
             y,
-            125.0,
+            155.0,
             y + row_h,
             palette.text_secondary,
         );
         self.draw_mini_bar_and_pct(
             rt,
             provider.weekly.as_ref(),
-            125.0,
+            156.0,
             y,
             row_h,
             34.0,
+            56.0,
             palette,
             show_used,
         );
@@ -393,51 +395,63 @@ impl BarState {
         row_y: f32,
         row_h: f32,
         bar_w: f32,
+        reset_w: f32,
         palette: &ThemePalette,
         show_used: bool,
     ) {
-        let bar_h = 5.0;
-        let bar_y = row_y + (row_h - bar_h) / 2.0;
-        fill_rounded_rect(
+        let bat_h = 10.0;
+        let bat_y = row_y + (row_h - bat_h) / 2.0;
+
+        let (fill_pct, fill_color, pct_text, reset_text) = if let Some(w) = window {
+            let display_pct = w.display_percent(show_used);
+            let color = palette.bar_fill_color(w.remaining_percent);
+            (
+                Some(display_pct),
+                color,
+                format!("{:.0}%", display_pct),
+                w.reset_clock_compact(),
+            )
+        } else {
+            (None, palette.muted_fill, "--".to_string(), String::new())
+        };
+
+        draw_battery_gauge(
             rt,
             bar_x,
-            bar_y,
-            bar_x + bar_w,
-            bar_y + bar_h,
-            2.5,
+            bat_y,
+            bar_w,
+            bat_h,
+            5,
+            fill_pct,
+            fill_color,
+            palette.text_secondary,
             palette.track_bg,
         );
 
-        let pct_text = if let Some(w) = window {
-            let display_pct = w.display_percent(show_used);
-            let fill_w = (bar_w * (display_pct / 100.0)).clamp(2.0, bar_w);
-            let color = palette.bar_fill_color(w.remaining_percent);
-            if display_pct > 0.5 {
-                fill_rounded_rect(
-                    rt,
-                    bar_x,
-                    bar_y,
-                    bar_x + fill_w,
-                    bar_y + bar_h,
-                    2.5,
-                    color,
-                );
-            }
-            format!("{:.0}%", display_pct)
-        } else {
-            "--".to_string()
-        };
-
+        let pct_right = bar_x + bar_w + 28.0;
         draw_text(
             rt,
             &pct_text,
             &self.fmt_pct,
             bar_x + bar_w + 1.0,
             row_y,
-            bar_x + bar_w + 29.0,
+            pct_right,
             row_y + row_h,
             palette.text_primary,
         );
+
+        if !reset_text.is_empty() {
+            draw_text(
+                rt,
+                &reset_text,
+                &self.fmt_reset,
+                pct_right + 3.0,
+                row_y,
+                pct_right + 3.0 + reset_w,
+                row_y + row_h,
+                palette.text_secondary,
+            );
+        }
     }
 
     fn toggle_popup(&self) {
@@ -595,6 +609,7 @@ unsafe extern "system" fn bar_wnd_proc(
             if wparam.0 == TIMER_REFRESH {
                 trigger_background_refresh(hwnd, state.shared.clone());
             } else if wparam.0 == TIMER_COUNTDOWN_TICK {
+                let _ = InvalidateRect(hwnd, None, false);
                 state.refresh_popup_if_visible();
             }
             LRESULT(0)

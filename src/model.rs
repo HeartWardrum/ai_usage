@@ -38,7 +38,7 @@ impl ProviderStatus {
 
     pub fn message(&self) -> Option<&str> {
         match self {
-            Self::Loading => Some("Refreshing..."),
+            Self::Loading => Some("刷新中..."),
             Self::Ok => None,
             Self::NotInstalled(msg) | Self::AuthRequired(msg) | Self::Error(msg) => {
                 Some(msg.as_str())
@@ -83,21 +83,59 @@ impl WindowQuota {
         let now = Utc::now();
         let diff = reset.signed_duration_since(now);
         if diff.num_seconds() <= 0 {
-            return "Resetting".to_string();
+            return "即将刷新".to_string();
         }
         let total_mins = diff.num_minutes();
         if total_mins < 1 {
-            return "<1m".to_string();
+            return "<1分".to_string();
         }
         let days = total_mins / (24 * 60);
         let hours = (total_mins % (24 * 60)) / 60;
         let mins = total_mins % 60;
         if days > 0 {
-            format!("{}d {}h", days, hours)
+            format!("{}天{}时", days, hours)
         } else if hours > 0 {
-            format!("{}h {}m", hours, mins)
+            format!("{}时{}分", hours, mins)
         } else {
-            format!("{}m", mins)
+            format!("{}分", mins)
+        }
+    }
+
+    /// Compact local reset clock time for the taskbar bar (e.g. `14:31` or `12/20 09:24`).
+    pub fn reset_clock_compact(&self) -> String {
+        let Some(reset) = self.reset_at else {
+            return String::new();
+        };
+        if reset.timestamp() <= 86_400 {
+            return String::new();
+        }
+        let now = Utc::now();
+        let diff = reset.signed_duration_since(now);
+        if diff.num_seconds() <= 0 {
+            return "即将".to_string();
+        }
+        let local: DateTime<Local> = reset.into();
+        if diff.num_hours() < 24 {
+            local.format("%H:%M").to_string()
+        } else {
+            local.format("%m/%d %H:%M").to_string()
+        }
+    }
+
+    /// Local reset clock time for the detail popup (e.g. `14:31` or `12-20 09:24`).
+    pub fn reset_clock_local(&self) -> String {
+        let Some(reset) = self.reset_at else {
+            return String::new();
+        };
+        if reset.timestamp() <= 86_400 {
+            return String::new();
+        }
+        let local: DateTime<Local> = reset.into();
+        let now_local = Local::now();
+        if local.date_naive() == now_local.date_naive() {
+            local.format("%H:%M").to_string()
+        } else {
+            local.format("%m-%d %H:%M").to_string()
         }
     }
 }
@@ -189,12 +227,12 @@ impl QuotaSnapshot {
                 id: ProviderId::Antigravity,
                 status: ProviderStatus::Ok,
                 five_hour: Some(WindowQuota::new(
-                    "5h Window",
+                    "5小时额度",
                     78.0,
                     Some(now + Duration::minutes(142)),
                 )),
                 weekly: Some(WindowQuota::new(
-                    "Weekly",
+                    "每周额度",
                     64.0,
                     Some(now + Duration::hours(76)),
                 )),
@@ -216,12 +254,12 @@ impl QuotaSnapshot {
                 id: ProviderId::Codex,
                 status: ProviderStatus::Ok,
                 five_hour: Some(WindowQuota::new(
-                    "5h Window",
+                    "5小时额度",
                     28.0,
                     Some(now + Duration::minutes(68)),
                 )),
                 weekly: Some(WindowQuota::new(
-                    "Weekly",
+                    "每周额度",
                     85.0,
                     Some(now + Duration::hours(114)),
                 )),
@@ -237,21 +275,26 @@ impl QuotaSnapshot {
             if !p.status.is_ok() {
                 return format!("{}: {}", p.id.short_label(), p.status.message().unwrap_or("--"));
             }
-            let h5 = p
-                .five_hour
-                .as_ref()
-                .map(|w| format!("{:.0}%", w.display_percent(show_used)))
-                .unwrap_or_else(|| "--".to_string());
-            let wk = p
-                .weekly
-                .as_ref()
-                .map(|w| format!("{:.0}%", w.display_percent(show_used)))
-                .unwrap_or_else(|| "--".to_string());
-            format!("{}: 5h {} | W {}", p.id.short_label(), h5, wk)
+            let fmt_win = |w: Option<&WindowQuota>| -> String {
+                match w {
+                    Some(q) => {
+                        let clock = q.reset_clock_compact();
+                        if clock.is_empty() {
+                            format!("{:.0}%", q.display_percent(show_used))
+                        } else {
+                            format!("{:.0}% ({})", q.display_percent(show_used), clock)
+                        }
+                    }
+                    None => "--".to_string(),
+                }
+            };
+            let h5 = fmt_win(p.five_hour.as_ref());
+            let wk = fmt_win(p.weekly.as_ref());
+            format!("{}: 5时 {} | 周 {}", p.id.short_label(), h5, wk)
         };
-        let suffix = if self.is_demo { " [Demo]" } else { "" };
+        let suffix = if self.is_demo { " [演示]" } else { "" };
         format!(
-            "AI Usage Bar{}\n{}\n{}",
+            "AI 额度监控{}\n{}\n{}",
             suffix,
             fmt_provider(&self.antigravity),
             fmt_provider(&self.codex)
@@ -263,9 +306,9 @@ impl QuotaSnapshot {
         match ts {
             Some(dt) => {
                 let local: DateTime<Local> = dt.into();
-                format!("Updated {}", local.format("%H:%M:%S"))
+                format!("更新于 {}", local.format("%H:%M:%S"))
             }
-            None => "Not updated yet".to_string(),
+            None => "尚未更新".to_string(),
         }
     }
 }

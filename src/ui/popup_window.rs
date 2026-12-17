@@ -2,8 +2,8 @@ use crate::model::ProviderQuota;
 use crate::theme::ThemePalette;
 use crate::ui::bar_window::SharedAppState;
 use crate::ui::{
-    apply_win11_corners, draw_rounded_rect, draw_text, fill_rounded_rect, to_wide,
-    window_dpi_scale, D2DContext, WM_APP_REFRESH_REQUEST,
+    apply_win11_corners, draw_battery_gauge, draw_provider_icon, draw_rounded_rect, draw_text,
+    fill_rounded_rect, to_wide, window_dpi_scale, D2DContext, WM_APP_REFRESH_REQUEST,
 };
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
@@ -32,13 +32,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-const POPUP_W_DIP: i32 = 324;
-const POPUP_H_DIP: i32 = 304;
+const POPUP_W_DIP: i32 = 356;
+const POPUP_H_DIP: i32 = 324;
 
 // Refresh button hit rect in DIPs
-const REFRESH_BTN_L: f32 = 248.0;
+const REFRESH_BTN_L: f32 = 280.0;
 const REFRESH_BTN_T: f32 = 11.0;
-const REFRESH_BTN_R: f32 = 310.0;
+const REFRESH_BTN_R: f32 = 342.0;
 const REFRESH_BTN_B: f32 = 33.0;
 
 pub struct PopupWindow {
@@ -80,7 +80,7 @@ impl PopupWindow {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 PCWSTR(class_name.as_ptr()),
-                PCWSTR(to_wide("AI Usage Details").as_ptr()),
+                PCWSTR(to_wide("AI 额度详情").as_ptr()),
                 WS_POPUP,
                 0,
                 0,
@@ -96,35 +96,35 @@ impl PopupWindow {
 
         let d2d = D2DContext::new()?;
         let fmt_title = d2d.create_text_format(
-            "Segoe UI",
+            "Microsoft YaHei UI",
             13.5,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         )?;
         let fmt_card_title = d2d.create_text_format(
-            "Segoe UI",
+            "Microsoft YaHei UI",
             12.0,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         )?;
         let fmt_body = d2d.create_text_format(
-            "Segoe UI",
+            "Microsoft YaHei UI",
             11.0,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         )?;
         let fmt_small_right = d2d.create_text_format(
-            "Segoe UI",
+            "Microsoft YaHei UI",
             10.5,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         )?;
         let fmt_btn = d2d.create_text_format(
-            "Segoe UI",
+            "Microsoft YaHei UI",
             10.5,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -257,9 +257,9 @@ impl PopupState {
 
             // Header
             let header = if snapshot.is_demo {
-                "AI Usage  [Demo]"
+                "AI 额度  [演示]"
             } else {
-                "AI Usage"
+                "AI 额度"
             };
             draw_text(
                 &rt,
@@ -267,7 +267,7 @@ impl PopupState {
                 &self.fmt_title,
                 14.0,
                 10.0,
-                236.0,
+                250.0,
                 34.0,
                 palette.text_primary,
             );
@@ -287,7 +287,7 @@ impl PopupState {
                 5.0,
                 btn_bg,
             );
-            let btn_text = if is_refreshing { "..." } else { "Refresh" };
+            let btn_text = if is_refreshing { "刷新中" } else { "刷新" };
             draw_text(
                 &rt,
                 btn_text,
@@ -306,7 +306,7 @@ impl PopupState {
                 12.0,
                 44.0,
                 w - 24.0,
-                108.0,
+                118.0,
                 palette.ag_badge,
                 &palette,
                 show_used,
@@ -317,9 +317,9 @@ impl PopupState {
                 &rt,
                 &snapshot.codex,
                 12.0,
-                162.0,
+                170.0,
                 w - 24.0,
-                108.0,
+                118.0,
                 palette.cx_badge,
                 &palette,
                 show_used,
@@ -327,9 +327,9 @@ impl PopupState {
 
             // Footer
             let mode_label = if show_used {
-                "Showing Used %"
+                "当前显示：已用比例"
             } else {
-                "Showing Remaining %"
+                "当前显示：剩余比例"
             };
             let footer_left = snapshot.last_updated_local_text();
             draw_text(
@@ -337,9 +337,9 @@ impl PopupState {
                 &footer_left,
                 &self.fmt_body,
                 14.0,
-                276.0,
+                294.0,
                 175.0,
-                298.0,
+                316.0,
                 palette.text_secondary,
             );
             draw_text(
@@ -347,9 +347,9 @@ impl PopupState {
                 mode_label,
                 &self.fmt_small_right,
                 175.0,
-                276.0,
+                294.0,
                 w - 14.0,
-                298.0,
+                316.0,
                 palette.text_secondary,
             );
 
@@ -375,13 +375,21 @@ impl PopupState {
         fill_rounded_rect(rt, x, y, x + w, y + h, 8.0, palette.card_bg);
         draw_rounded_rect(rt, x, y, x + w, y + h, 8.0, 1.0, palette.card_border);
 
-        // Accent dot + title
-        fill_rounded_rect(rt, x + 12.0, y + 14.0, x + 20.0, y + 22.0, 4.0, accent);
+        // Provider vector icon + title
+        draw_provider_icon(
+            &self.d2d.d2d_factory,
+            rt,
+            provider.id,
+            x + 12.0,
+            y + 10.0,
+            16.0,
+            accent,
+        );
         draw_text(
             rt,
             provider.id.display_name(),
             &self.fmt_card_title,
-            x + 26.0,
+            x + 34.0,
             y + 8.0,
             x + w - 12.0,
             y + 28.0,
@@ -389,13 +397,13 @@ impl PopupState {
         );
 
         if !provider.status.is_ok() {
-            let msg = provider.status.message().unwrap_or("Unavailable");
+            let msg = provider.status.message().unwrap_or("暂不可用");
             draw_text(
                 rt,
                 msg,
                 &self.fmt_body,
                 x + 12.0,
-                y + 34.0,
+                y + 36.0,
                 x + w - 12.0,
                 y + h - 10.0,
                 palette.text_secondary,
@@ -406,7 +414,7 @@ impl PopupState {
         // 5h window row
         self.draw_window_row(
             rt,
-            "5h Window",
+            "5小时额度",
             provider.five_hour.as_ref(),
             x + 12.0,
             y + 34.0,
@@ -418,10 +426,10 @@ impl PopupState {
         // Weekly window row
         self.draw_window_row(
             rt,
-            "Weekly Window",
+            "每周额度",
             provider.weekly.as_ref(),
             x + 12.0,
-            y + 68.0,
+            y + 74.0,
             w - 24.0,
             palette,
             show_used,
@@ -447,7 +455,7 @@ impl PopupState {
             &self.fmt_body,
             x,
             y,
-            x + 120.0,
+            x + 86.0,
             y + 16.0,
             palette.text_secondary,
         );
@@ -455,11 +463,13 @@ impl PopupState {
         let right_text = match win {
             Some(q) => {
                 let pct = q.display_percent(show_used);
+                let clock = q.reset_clock_local();
                 let cd = q.countdown_text();
-                if cd.is_empty() {
-                    format!("{:.0}%", pct)
-                } else {
-                    format!("{:.0}%  ·  {}", pct, cd)
+                match (clock.is_empty(), cd.is_empty()) {
+                    (false, false) => format!("{:.0}%  ·  {} ({})", pct, clock, cd),
+                    (false, true) => format!("{:.0}%  ·  {}", pct, clock),
+                    (true, false) => format!("{:.0}%  ·  {}", pct, cd),
+                    (true, true) => format!("{:.0}%", pct),
                 }
             }
             None => "--".to_string(),
@@ -468,25 +478,35 @@ impl PopupState {
             rt,
             &right_text,
             &self.fmt_small_right,
-            x + 120.0,
+            x + 86.0,
             y,
             x + w,
             y + 16.0,
             palette.text_primary,
         );
 
-        // Progress bar
-        let bar_y = y + 20.0;
-        let bar_h = 7.0;
-        fill_rounded_rect(rt, x, bar_y, x + w, bar_y + bar_h, 3.5, palette.track_bg);
-        if let Some(q) = win {
-            let pct = q.display_percent(show_used);
-            if pct > 0.5 {
-                let fill_w = (w * (pct / 100.0)).clamp(4.0, w);
-                let color = palette.bar_fill_color(q.remaining_percent);
-                fill_rounded_rect(rt, x, bar_y, x + fill_w, bar_y + bar_h, 3.5, color);
-            }
-        }
+        // Segmented battery progress bar (10 cells, 14 DIP tall)
+        let bat_y = y + 20.0;
+        let bat_h = 13.5;
+        let (fill_pct, fill_color) = match win {
+            Some(q) => (
+                Some(q.display_percent(show_used)),
+                palette.bar_fill_color(q.remaining_percent),
+            ),
+            None => (None, palette.muted_fill),
+        };
+        draw_battery_gauge(
+            rt,
+            x,
+            bat_y,
+            w,
+            bat_h,
+            10,
+            fill_pct,
+            fill_color,
+            palette.text_secondary,
+            palette.track_bg,
+        );
     }
 
     fn is_in_refresh_btn(&self, lparam: LPARAM) -> bool {

@@ -100,7 +100,7 @@ pub fn show_context_menu(
             hmenu,
             MF_STRING,
             CMD_REFRESH as usize,
-            PCWSTR(to_wide("Refresh Now").as_ptr()),
+            PCWSTR(to_wide("立即刷新").as_ptr()),
         );
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
@@ -108,31 +108,31 @@ pub fn show_context_menu(
             hmenu,
             MF_STRING | if show_bar { MF_CHECKED } else { MF_UNCHECKED },
             CMD_TOGGLE_BAR as usize,
-            PCWSTR(to_wide("Show Taskbar Bar").as_ptr()),
+            PCWSTR(to_wide("显示任务栏状态条").as_ptr()),
         );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING | if show_used { MF_CHECKED } else { MF_UNCHECKED },
             CMD_TOGGLE_USED as usize,
-            PCWSTR(to_wide("Show Used % (instead of Remaining %)").as_ptr()),
+            PCWSTR(to_wide("显示已用比例（默认显示剩余）").as_ptr()),
         );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING | if locked { MF_CHECKED } else { MF_UNCHECKED },
             CMD_TOGGLE_LOCK as usize,
-            PCWSTR(to_wide("Lock Taskbar Position").as_ptr()),
+            PCWSTR(to_wide("锁定任务栏位置").as_ptr()),
         );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING | if demo_mode { MF_CHECKED } else { MF_UNCHECKED },
             CMD_TOGGLE_DEMO as usize,
-            PCWSTR(to_wide("Demo Data Mode").as_ptr()),
+            PCWSTR(to_wide("演示数据模式").as_ptr()),
         );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED },
             CMD_TOGGLE_AUTOSTART as usize,
-            PCWSTR(to_wide("Launch at Startup").as_ptr()),
+            PCWSTR(to_wide("开机自动启动").as_ptr()),
         );
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -140,7 +140,7 @@ pub fn show_context_menu(
             hmenu,
             MF_STRING,
             CMD_EXIT as usize,
-            PCWSTR(to_wide("Exit").as_ptr()),
+            PCWSTR(to_wide("退出").as_ptr()),
         );
 
         let mut pt = POINT::default();
