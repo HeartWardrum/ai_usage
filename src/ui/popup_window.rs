@@ -33,7 +33,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const POPUP_W_DIP: i32 = 356;
-const POPUP_H_DIP: i32 = 324;
+const POPUP_H_TWO_DIP: i32 = 324;
+const POPUP_H_ONE_DIP: i32 = 198;
+
+fn popup_height_dip(show_ag: bool, show_cx: bool) -> i32 {
+    if show_ag && show_cx {
+        POPUP_H_TWO_DIP
+    } else {
+        POPUP_H_ONE_DIP
+    }
+}
 
 // Refresh button hit rect in DIPs
 const REFRESH_BTN_L: f32 = 280.0;
@@ -85,7 +94,7 @@ impl PopupWindow {
                 0,
                 0,
                 POPUP_W_DIP,
-                POPUP_H_DIP,
+                POPUP_H_TWO_DIP,
                 None,
                 None,
                 hinstance,
@@ -162,8 +171,18 @@ impl PopupWindow {
             let mut anchor_rc = RECT::default();
             let _ = GetWindowRect(anchor_hwnd, &mut anchor_rc);
             let scale = window_dpi_scale(anchor_hwnd);
+            let popup_h_dip = {
+                let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut PopupState;
+                if !ptr.is_null() {
+                    let state = &*ptr;
+                    let cfg = state.shared.config.lock().unwrap();
+                    popup_height_dip(cfg.show_antigravity, cfg.show_codex)
+                } else {
+                    POPUP_H_TWO_DIP
+                }
+            };
             let w_px = (POPUP_W_DIP as f32 * scale).round() as i32;
-            let h_px = (POPUP_H_DIP as f32 * scale).round() as i32;
+            let h_px = (popup_h_dip as f32 * scale).round() as i32;
             let gap_px = (10.0 * scale).round() as i32;
 
             let mut x = anchor_rc.left;
@@ -233,12 +252,16 @@ impl PopupState {
 
         let palette = ThemePalette::for_popup();
         let snapshot = self.shared.snapshot.lock().unwrap().clone();
-        let show_used = self.shared.config.lock().unwrap().show_used_percent;
+        let (show_used, show_ag, show_cx) = {
+            let cfg = self.shared.config.lock().unwrap();
+            (cfg.show_used_percent, cfg.show_antigravity, cfg.show_codex)
+        };
+        let show_ag = show_ag || !show_cx;
         let is_refreshing = self.shared.refreshing.load(Ordering::Relaxed);
         let hover_refresh = *self.hover_refresh.borrow();
 
         let w = POPUP_W_DIP as f32;
-        let h = POPUP_H_DIP as f32;
+        let h = popup_height_dip(show_ag, show_cx) as f32;
 
         unsafe {
             rt.BeginDraw();
@@ -299,33 +322,38 @@ impl PopupState {
                 palette.text_primary,
             );
 
-            // Card 1: Antigravity
-            self.draw_provider_card(
-                &rt,
-                &snapshot.antigravity,
-                12.0,
-                44.0,
-                w - 24.0,
-                118.0,
-                palette.ag_badge,
-                &palette,
-                show_used,
-            );
-
-            // Card 2: Codex
-            self.draw_provider_card(
-                &rt,
-                &snapshot.codex,
-                12.0,
-                170.0,
-                w - 24.0,
-                118.0,
-                palette.cx_badge,
-                &palette,
-                show_used,
-            );
+            let mut card_y = 44.0;
+            if show_ag {
+                self.draw_provider_card(
+                    &rt,
+                    &snapshot.antigravity,
+                    12.0,
+                    card_y,
+                    w - 24.0,
+                    118.0,
+                    palette.ag_badge,
+                    &palette,
+                    show_used,
+                );
+                card_y += 126.0;
+            }
+            if show_cx {
+                self.draw_provider_card(
+                    &rt,
+                    &snapshot.codex,
+                    12.0,
+                    card_y,
+                    w - 24.0,
+                    118.0,
+                    palette.cx_badge,
+                    &palette,
+                    show_used,
+                );
+                card_y += 126.0;
+            }
 
             // Footer
+            let footer_y = card_y - 2.0;
             let mode_label = if show_used {
                 "当前显示：已用比例"
             } else {
@@ -337,9 +365,9 @@ impl PopupState {
                 &footer_left,
                 &self.fmt_body,
                 14.0,
-                294.0,
+                footer_y,
                 175.0,
-                316.0,
+                footer_y + 22.0,
                 palette.text_secondary,
             );
             draw_text(
@@ -347,9 +375,9 @@ impl PopupState {
                 mode_label,
                 &self.fmt_small_right,
                 175.0,
-                294.0,
+                footer_y,
                 w - 14.0,
-                316.0,
+                footer_y + 22.0,
                 palette.text_secondary,
             );
 

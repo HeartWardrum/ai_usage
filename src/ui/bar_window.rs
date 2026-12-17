@@ -187,8 +187,8 @@ pub fn create_bar_window(
     // Add system tray icon
     let tooltip = {
         let snap = shared.snapshot.lock().unwrap();
-        let show_used = shared.config.lock().unwrap().show_used_percent;
-        snap.tray_tooltip(show_used)
+        let cfg = shared.config.lock().unwrap();
+        snap.tray_tooltip(cfg.show_used_percent, cfg.show_antigravity, cfg.show_codex)
     };
     tray::add_tray_icon(hwnd, &tooltip);
 
@@ -232,8 +232,11 @@ pub fn trigger_background_refresh(bar_hwnd: HWND, shared: Arc<SharedAppState>) {
     }
     let hwnd_raw = bar_hwnd.0 as isize;
     std::thread::spawn(move || {
-        let demo = shared.config.lock().unwrap().demo_mode;
-        let snapshot = crate::providers::fetch_all(demo);
+        let (demo, show_ag, show_cx) = {
+            let cfg = shared.config.lock().unwrap();
+            (cfg.demo_mode, cfg.show_antigravity, cfg.show_codex)
+        };
+        let snapshot = crate::providers::fetch_all(demo, show_ag, show_cx);
         {
             let mut guard = shared.snapshot.lock().unwrap();
             *guard = snapshot;
@@ -266,7 +269,11 @@ impl BarState {
 
         let palette = ThemePalette::for_taskbar();
         let snapshot = self.shared.snapshot.lock().unwrap().clone();
-        let show_used = self.shared.config.lock().unwrap().show_used_percent;
+        let (show_used, show_ag, show_cx) = {
+            let cfg = self.shared.config.lock().unwrap();
+            (cfg.show_used_percent, cfg.show_antigravity, cfg.show_codex)
+        };
+        let show_ag = show_ag || !show_cx;
 
         let w = BAR_WIDTH_DIP as f32;
         let h = BAR_HEIGHT_DIP as f32;
@@ -287,24 +294,51 @@ impl BarState {
                 palette.bar_border,
             );
 
-            self.draw_provider_row(
-                &rt,
-                &snapshot.antigravity,
-                3.0,
-                15.0,
-                palette.ag_badge,
-                &palette,
-                show_used,
-            );
-            self.draw_provider_row(
-                &rt,
-                &snapshot.codex,
-                20.0,
-                15.0,
-                palette.cx_badge,
-                &palette,
-                show_used,
-            );
+            match (show_ag, show_cx) {
+                (true, true) => {
+                    self.draw_provider_row(
+                        &rt,
+                        &snapshot.antigravity,
+                        3.0,
+                        15.0,
+                        palette.ag_badge,
+                        &palette,
+                        show_used,
+                    );
+                    self.draw_provider_row(
+                        &rt,
+                        &snapshot.codex,
+                        20.0,
+                        15.0,
+                        palette.cx_badge,
+                        &palette,
+                        show_used,
+                    );
+                }
+                (true, false) => {
+                    self.draw_provider_row(
+                        &rt,
+                        &snapshot.antigravity,
+                        11.5,
+                        15.0,
+                        palette.ag_badge,
+                        &palette,
+                        show_used,
+                    );
+                }
+                (false, true) => {
+                    self.draw_provider_row(
+                        &rt,
+                        &snapshot.codex,
+                        11.5,
+                        15.0,
+                        palette.cx_badge,
+                        &palette,
+                        show_used,
+                    );
+                }
+                (false, false) => {}
+            }
 
             if rt.EndDraw(None, None).is_err() {
                 *self.rt.borrow_mut() = None;
@@ -514,6 +548,8 @@ impl BarState {
         let Some(action) = tray::show_context_menu(
             self.hwnd,
             cfg.show_taskbar_bar,
+            cfg.show_antigravity,
+            cfg.show_codex,
             cfg.show_used_percent,
             cfg.locked,
             cfg.demo_mode,
@@ -536,6 +572,34 @@ impl BarState {
                 c.save();
                 drop(c);
                 self.overlay.enabled.store(now_enabled, Ordering::SeqCst);
+            }
+            MenuAction::ToggleAntigravity => {
+                let mut c = self.shared.config.lock().unwrap();
+                if c.show_antigravity && !c.show_codex {
+                    // Keep at least one provider visible; switch to Codex instead.
+                    c.show_antigravity = false;
+                    c.show_codex = true;
+                } else {
+                    c.show_antigravity = !c.show_antigravity;
+                }
+                c.save();
+                drop(c);
+                self.update_tray_and_repaint();
+                trigger_background_refresh(self.hwnd, self.shared.clone());
+            }
+            MenuAction::ToggleCodex => {
+                let mut c = self.shared.config.lock().unwrap();
+                if c.show_codex && !c.show_antigravity {
+                    // Keep at least one provider visible; switch to Antigravity instead.
+                    c.show_codex = false;
+                    c.show_antigravity = true;
+                } else {
+                    c.show_codex = !c.show_codex;
+                }
+                c.save();
+                drop(c);
+                self.update_tray_and_repaint();
+                trigger_background_refresh(self.hwnd, self.shared.clone());
             }
             MenuAction::ToggleShowUsed => {
                 let mut c = self.shared.config.lock().unwrap();
@@ -571,8 +635,8 @@ impl BarState {
     fn update_tray_and_repaint(&self) {
         let tooltip = {
             let snap = self.shared.snapshot.lock().unwrap();
-            let show_used = self.shared.config.lock().unwrap().show_used_percent;
-            snap.tray_tooltip(show_used)
+            let cfg = self.shared.config.lock().unwrap();
+            snap.tray_tooltip(cfg.show_used_percent, cfg.show_antigravity, cfg.show_codex)
         };
         tray::update_tray_tooltip(self.hwnd, &tooltip);
         unsafe {

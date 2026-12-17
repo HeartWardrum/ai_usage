@@ -21,12 +21,16 @@ const CMD_TOGGLE_DEMO: u32 = 105;
 const CMD_TOGGLE_AUTOSTART: u32 = 106;
 const CMD_EXIT: u32 = 107;
 const CMD_OPEN_SETUP: u32 = 108;
+const CMD_TOGGLE_AG: u32 = 109;
+const CMD_TOGGLE_CX: u32 = 110;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     Refresh,
     OpenSetupGuide,
     ToggleTaskbarBar,
+    ToggleAntigravity,
+    ToggleCodex,
     ToggleShowUsed,
     ToggleLock,
     ToggleDemo,
@@ -90,6 +94,8 @@ pub fn remove_tray_icon(hwnd: HWND) {
 pub fn show_context_menu(
     hwnd: HWND,
     show_bar: bool,
+    show_ag: bool,
+    show_cx: bool,
     show_used: bool,
     locked: bool,
     demo_mode: bool,
@@ -118,6 +124,19 @@ pub fn show_context_menu(
             CMD_TOGGLE_BAR as usize,
             PCWSTR(to_wide("显示任务栏状态条").as_ptr()),
         );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | if show_ag { MF_CHECKED } else { MF_UNCHECKED },
+            CMD_TOGGLE_AG as usize,
+            PCWSTR(to_wide("显示 Antigravity").as_ptr()),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | if show_cx { MF_CHECKED } else { MF_UNCHECKED },
+            CMD_TOGGLE_CX as usize,
+            PCWSTR(to_wide("显示 Codex").as_ptr()),
+        );
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             hmenu,
             MF_STRING | if show_used { MF_CHECKED } else { MF_UNCHECKED },
@@ -171,6 +190,8 @@ pub fn show_context_menu(
             CMD_REFRESH => Some(MenuAction::Refresh),
             CMD_OPEN_SETUP => Some(MenuAction::OpenSetupGuide),
             CMD_TOGGLE_BAR => Some(MenuAction::ToggleTaskbarBar),
+            CMD_TOGGLE_AG => Some(MenuAction::ToggleAntigravity),
+            CMD_TOGGLE_CX => Some(MenuAction::ToggleCodex),
             CMD_TOGGLE_USED => Some(MenuAction::ToggleShowUsed),
             CMD_TOGGLE_LOCK => Some(MenuAction::ToggleLock),
             CMD_TOGGLE_DEMO => Some(MenuAction::ToggleDemo),

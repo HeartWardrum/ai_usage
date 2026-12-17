@@ -270,7 +270,7 @@ impl QuotaSnapshot {
         }
     }
 
-    pub fn tray_tooltip(&self, show_used: bool) -> String {
+    pub fn tray_tooltip(&self, show_used: bool, show_ag: bool, show_cx: bool) -> String {
         let fmt_provider = |p: &ProviderQuota| -> String {
             if !p.status.is_ok() {
                 return format!("{}: {}", p.id.short_label(), p.status.message().unwrap_or("--"));
@@ -293,12 +293,14 @@ impl QuotaSnapshot {
             format!("{}: 5时 {} | 周 {}", p.id.short_label(), h5, wk)
         };
         let suffix = if self.is_demo { " [演示]" } else { "" };
-        format!(
-            "AI 额度监控{}\n{}\n{}",
-            suffix,
-            fmt_provider(&self.antigravity),
-            fmt_provider(&self.codex)
-        )
+        let mut lines = vec![format!("AI 额度监控{}", suffix)];
+        if show_ag || !show_cx {
+            lines.push(fmt_provider(&self.antigravity));
+        }
+        if show_cx {
+            lines.push(fmt_provider(&self.codex));
+        }
+        lines.join("\n")
     }
 
     pub fn last_updated_local_text(&self) -> String {

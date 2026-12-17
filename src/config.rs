@@ -27,6 +27,10 @@ pub struct AppConfig {
     pub demo_mode: bool,
     /// User chose to skip the startup CLI installation guide.
     pub setup_skipped: bool,
+    /// Show Antigravity quota.
+    pub show_antigravity: bool,
+    /// Show Codex quota.
+    pub show_codex: bool,
 }
 
 impl Default for AppConfig {
@@ -39,6 +43,8 @@ impl Default for AppConfig {
             refresh_interval_secs: 180,
             demo_mode: false,
             setup_skipped: false,
+            show_antigravity: true,
+            show_codex: true,
         }
     }
 }

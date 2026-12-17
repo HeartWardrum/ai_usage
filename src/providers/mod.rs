@@ -8,27 +8,38 @@ use std::process::Command;
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Fetch both providers concurrently on short-lived worker threads.
-pub fn fetch_all(demo_mode: bool) -> QuotaSnapshot {
+/// Fetch enabled providers concurrently on short-lived worker threads.
+pub fn fetch_all(demo_mode: bool, fetch_ag: bool, fetch_cx: bool) -> QuotaSnapshot {
     if demo_mode {
         return QuotaSnapshot::demo();
     }
 
-    let ag_handle = std::thread::spawn(antigravity::fetch);
-    let cx_handle = std::thread::spawn(codex::fetch);
+    let ag_handle = if fetch_ag || !fetch_cx {
+        Some(std::thread::spawn(antigravity::fetch))
+    } else {
+        None
+    };
+    let cx_handle = if fetch_cx {
+        Some(std::thread::spawn(codex::fetch))
+    } else {
+        None
+    };
 
-    let antigravity = ag_handle
-        .join()
-        .unwrap_or_else(|_| crate::model::ProviderQuota::error(
-            crate::model::ProviderId::Antigravity,
-            "Worker panicked",
-        ));
-    let codex = cx_handle
-        .join()
-        .unwrap_or_else(|_| crate::model::ProviderQuota::error(
-            crate::model::ProviderId::Codex,
-            "Worker panicked",
-        ));
+    let antigravity = match ag_handle {
+        Some(h) => h.join().unwrap_or_else(|_| {
+            crate::model::ProviderQuota::error(
+                crate::model::ProviderId::Antigravity,
+                "Worker panicked",
+            )
+        }),
+        None => crate::model::ProviderQuota::loading(crate::model::ProviderId::Antigravity),
+    };
+    let codex = match cx_handle {
+        Some(h) => h.join().unwrap_or_else(|_| {
+            crate::model::ProviderQuota::error(crate::model::ProviderId::Codex, "Worker panicked")
+        }),
+        None => crate::model::ProviderQuota::loading(crate::model::ProviderId::Codex),
+    };
 
     QuotaSnapshot {
         antigravity,
