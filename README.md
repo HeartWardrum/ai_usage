@@ -1,35 +1,32 @@
-# AI Usage Bar (Windows 11)
+# AI Usage Bar
 
-极致轻量的 Windows 11 专用任务栏额度监控小工具（Rust + 原生 Win32 / Direct2D，无 WebView2 / Electron），支持在任务栏左侧常驻显示 **Antigravity** 和 **Codex (ChatGPT)** 的 **5 小时 / 周额度**。
+轻量级 Windows 11 任务栏 AI 额度监控小工具，在任务栏直接显示 **Antigravity** 和 **Codex (ChatGPT)** 的 **5 小时 / 每周额度**、小电池电量条及**下次刷新时间**。
 
-## 特性
-- **原生 Win11 任务栏悬浮条**：自动贴合任务栏左侧空白区，支持拖动微调位置、深浅色自动跟随系统、Per-Monitor High DPI 锐利渲染、全屏游戏/视频自动隐藏。
-- **零侵入公开接口**：
-  - **Antigravity**：通过官方 Antigravity CLI（`agy usage --json`）读取同账号额度。
-  - **Codex (ChatGPT)**：通过官方 OpenAI Codex CLI（`codex app-server` JSON-RPC `account/rateLimits/read`）读取同账号 5 小时与周额度。
-- **系统托盘 + Win11 圆角详情面板**：左键单击小条或托盘图标弹出详情卡片，查看重置倒计时并支持一键刷新；右键菜单支持切换「剩余% / 已用%」、锁定位置、演示模式与开机自启。
+## 快速上手
 
-## 前置准备（安装并登录官方 CLI）
+1. **直接运行**：双击 `ai-usage-bar.exe`。
+2. **安装与登录 CLI**：
+   - 首次打开若检测到未安装 `agy` 或 `codex`，会自动弹出**「CLI 工具安装引导」**窗口。
+   - 按提示点击 **一键安装** → **打开登录** → **重新检测** 即可；只用其中一个也可以直接点 **跳过**。
+3. **开始使用**：任务栏会自动显示双平台小电池进度条与刷新时间（默认每 3 分钟自动刷新）。
 
-1. **Antigravity CLI (`agy`)**（与 Antigravity App 共享同一 Google 账号额度）：
-   ```powershell
-   irm https://antigravity.google/cli/install.ps1 | iex
-   agy
-   ```
-2. **OpenAI Codex CLI (`codex`)**（与 ChatGPT 账号共享 5h / 周额度）：
-   ```powershell
-   npm install -g @openai/codex
-   codex login
-   ```
+## 常用操作
 
-## 编译与运行
+- **左键点击**状态条 / 托盘图标：打开详情面板（查看 10 格电量、刷新时间与倒计时，支持手动刷新）。
+- **左键拖动**状态条：自由调整在任务栏上的水平位置。
+- **右键点击**状态条 / 托盘图标：打开中文设置菜单，支持：
+  - 立即刷新 / 打开 CLI 安装引导
+  - 切换显示「剩余比例 / 已用比例」
+  - 锁定任务栏位置 / 隐藏状态条
+  - 开机自动启动 / 演示数据模式
+
+## 从源码编译
 
 ```powershell
 cargo build --release
 .\target\release\ai-usage-bar.exe
 ```
 
-尚未安装/登录 CLI 时，可以先用演示数据预览界面：
-```powershell
-.\target\release\ai-usage-bar.exe --demo
-```
+可选启动参数：
+- `--demo`：使用演示数据预览界面
+- `--setup`：启动时直接打开 CLI 安装引导窗口
