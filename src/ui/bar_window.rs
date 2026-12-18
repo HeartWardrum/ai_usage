@@ -7,8 +7,8 @@ use crate::ui::taskbar::{self, OverlayControl, ZOrderHooks};
 use crate::ui::tray::{self, MenuAction};
 use crate::ui::{
     apply_win11_corners, draw_battery_gauge, draw_provider_icon, draw_rounded_rect, draw_text,
-    to_wide, window_dpi_scale, D2DContext, WM_APP_DATA_UPDATED, WM_APP_REFRESH_REQUEST,
-    WM_APP_TRAY,
+    to_wide, window_dpi_scale, D2DContext, WM_APP_DATA_UPDATED, WM_APP_FULLSCREEN_ENDED,
+    WM_APP_REFRESH_REQUEST, WM_APP_TRAY,
 };
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -66,6 +66,7 @@ struct BarState {
     drag_moved: RefCell<bool>,
     drag_start_cursor: RefCell<POINT>,
     drag_start_left_px: RefCell<i32>,
+    deferred_refresh: RefCell<bool>,
 }
 
 pub fn create_bar_window(
@@ -182,6 +183,7 @@ pub fn create_bar_window(
         drag_moved: RefCell::new(false),
         drag_start_cursor: RefCell::new(POINT::default()),
         drag_start_left_px: RefCell::new(0),
+        deferred_refresh: RefCell::new(false),
     });
 
     unsafe {
@@ -715,10 +717,24 @@ unsafe extern "system" fn bar_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_REFRESH {
-                trigger_background_refresh(hwnd, state.shared.clone());
+                // Defer automatic CLI polling while a fullscreen game/app is active
+                // so nothing ever steals focus or causes frame stutters mid-game.
+                if taskbar::is_fullscreen_active(hwnd) {
+                    *state.deferred_refresh.borrow_mut() = true;
+                } else {
+                    *state.deferred_refresh.borrow_mut() = false;
+                    trigger_background_refresh(hwnd, state.shared.clone());
+                }
             } else if wparam.0 == TIMER_COUNTDOWN_TICK {
                 let _ = InvalidateRect(hwnd, None, false);
                 state.refresh_popup_if_visible();
+            }
+            LRESULT(0)
+        }
+        WM_APP_FULLSCREEN_ENDED => {
+            if *state.deferred_refresh.borrow() {
+                *state.deferred_refresh.borrow_mut() = false;
+                trigger_background_refresh(hwnd, state.shared.clone());
             }
             LRESULT(0)
         }

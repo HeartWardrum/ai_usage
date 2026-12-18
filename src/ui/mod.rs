@@ -30,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, WM_APP};
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_DATA_UPDATED: u32 = WM_APP + 2;
 pub const WM_APP_REFRESH_REQUEST: u32 = WM_APP + 3;
+pub const WM_APP_FULLSCREEN_ENDED: u32 = WM_APP + 4;
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

@@ -190,8 +190,12 @@ impl SetupWindow {
             fmt_badge,
             fmt_btn,
             shared,
-            agy_installed: RefCell::new(antigravity::find_agy_executable().is_some()),
-            codex_installed: RefCell::new(codex::find_codex_executable().is_some()),
+            agy_installed: RefCell::new(
+                antigravity::has_antigravity_auth() || antigravity::find_agy_executable().is_some(),
+            ),
+            codex_installed: RefCell::new(
+                codex::has_codex_auth() || codex::find_codex_executable().is_some(),
+            ),
             hover_btn: RefCell::new(None),
         });
 
@@ -248,7 +252,10 @@ impl SetupWindow {
 }
 
 pub fn needs_cli_setup() -> bool {
-    antigravity::find_agy_executable().is_none() || codex::find_codex_executable().is_none()
+    let agy_ready =
+        antigravity::has_antigravity_auth() || antigravity::find_agy_executable().is_some();
+    let cx_ready = codex::has_codex_auth() || codex::find_codex_executable().is_some();
+    !agy_ready || !cx_ready
 }
 
 impl SetupState {
@@ -261,8 +268,10 @@ impl SetupState {
     }
 
     fn refresh_cli_detection(&self) {
-        *self.agy_installed.borrow_mut() = antigravity::find_agy_executable().is_some();
-        *self.codex_installed.borrow_mut() = codex::find_codex_executable().is_some();
+        *self.agy_installed.borrow_mut() =
+            antigravity::has_antigravity_auth() || antigravity::find_agy_executable().is_some();
+        *self.codex_installed.borrow_mut() =
+            codex::has_codex_auth() || codex::find_codex_executable().is_some();
     }
 
     fn hit_test(&self, lparam: LPARAM) -> Option<ButtonId> {

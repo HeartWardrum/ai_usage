@@ -1,4 +1,5 @@
 use crate::model::{ProviderId, ProviderQuota, ProviderStatus, WindowQuota};
+use crate::providers::http;
 use crate::providers::{build_hidden_command, find_executable};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -8,35 +9,183 @@ use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::Duration;
 
+const HTTP_TIMEOUT_MS: i32 = 10_000;
 const RPC_TIMEOUT: Duration = Duration::from_secs(12);
+const WHAM_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+
+struct CodexAuth {
+    access_token: String,
+    account_id: Option<String>,
+}
+
+pub fn has_codex_auth() -> bool {
+    load_codex_auth().is_some()
+}
 
 pub fn fetch() -> ProviderQuota {
-    let Some(exe) = find_codex_executable() else {
+    if let Some(auth) = load_codex_auth() {
+        match fetch_via_http(&auth) {
+            Ok(quota) => return quota,
+            Err(HttpFetchErr::AuthExpired) => {
+                // Only fall back to direct native `codex.exe` (never `.cmd`) so token refresh
+                // can happen silently with zero console flash.
+                if let Some(native_exe) = find_native_codex_exe_only() {
+                    if let Ok(val) = query_codex_rate_limits(&native_exe) {
+                        let parsed = parse_codex_response(&val);
+                        if parsed.status.is_ok() {
+                            return parsed;
+                        }
+                    }
+                }
+                return ProviderQuota::auth_required(
+                    ProviderId::Codex,
+                    "Codex 登录已过期，请在终端运行 codex login",
+                );
+            }
+            Err(HttpFetchErr::Other(err)) => {
+                return ProviderQuota::error(ProviderId::Codex, err);
+            }
+        }
+    }
+
+    if find_codex_executable().is_none() {
         return ProviderQuota::not_installed(
             ProviderId::Codex,
             "请先安装 Codex CLI 并运行 codex login 登录",
         );
+    }
+
+    ProviderQuota::auth_required(
+        ProviderId::Codex,
+        "请在终端运行 codex login 完成登录",
+    )
+}
+
+enum HttpFetchErr {
+    AuthExpired,
+    Other(String),
+}
+
+fn codex_auth_path() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|p| p.join(".codex").join("auth.json"))
+}
+
+fn load_codex_auth() -> Option<CodexAuth> {
+    let path = codex_auth_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let root: Value = serde_json::from_str(&raw).ok()?;
+    let tokens = root.get("tokens")?;
+    let access_token = tokens
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let account_id = tokens
+        .get("account_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    Some(CodexAuth {
+        access_token,
+        account_id,
+    })
+}
+
+fn fetch_via_http(auth: &CodexAuth) -> Result<ProviderQuota, HttpFetchErr> {
+    let bearer = format!("Bearer {}", auth.access_token);
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("Authorization", &bearer),
+        ("Accept", "application/json"),
+        ("User-Agent", "ai-usage-bar/0.1"),
+    ];
+    if let Some(ref acct) = auth.account_id {
+        headers.push(("ChatGPT-Account-Id", acct));
+    }
+
+    let resp = http::request("GET", WHAM_USAGE_URL, &headers, None, HTTP_TIMEOUT_MS)
+        .map_err(HttpFetchErr::Other)?;
+
+    if resp.status == 401 || resp.status == 403 {
+        return Err(HttpFetchErr::AuthExpired);
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(HttpFetchErr::Other(format!(
+            "Codex 接口返回 HTTP {}",
+            resp.status
+        )));
+    }
+
+    let root: Value = serde_json::from_str(&resp.body)
+        .map_err(|e| HttpFetchErr::Other(format!("Codex 响应解析失败: {}", e)))?;
+
+    Ok(parse_wham_usage(&root))
+}
+
+pub fn parse_wham_usage(root: &Value) -> ProviderQuota {
+    let Some(rl) = root.get("rate_limit") else {
+        return ProviderQuota::error(ProviderId::Codex, "Codex 响应缺少 rate_limit 字段");
     };
 
-    match query_codex_rate_limits(&exe) {
-        Ok(value) => parse_codex_response(&value),
-        Err(err) => {
-            let lower = err.to_lowercase();
-            if lower.contains("auth")
-                || lower.contains("login")
-                || lower.contains("unauthorized")
-                || lower.contains("sign in")
-                || lower.contains("not logged")
-            {
-                ProviderQuota::auth_required(
-                    ProviderId::Codex,
-                    "请在终端运行 codex login 完成登录",
-                )
-            } else {
-                ProviderQuota::error(ProviderId::Codex, err)
-            }
-        }
+    let five_hour = rl
+        .get("primary_window")
+        .and_then(|w| parse_wham_window(w, "5小时额度"));
+    let weekly = rl
+        .get("secondary_window")
+        .and_then(|w| parse_wham_window(w, "每周额度"));
+
+    if five_hour.is_none() && weekly.is_none() {
+        return ProviderQuota::auth_required(
+            ProviderId::Codex,
+            "未获取到 Codex 额度，请检查 codex login 登录状态",
+        );
     }
+
+    ProviderQuota {
+        id: ProviderId::Codex,
+        status: ProviderStatus::Ok,
+        five_hour,
+        weekly,
+        sub_pools: Vec::new(),
+        updated_at: Some(Utc::now()),
+    }
+}
+
+fn parse_wham_window(win: &Value, default_label: &str) -> Option<WindowQuota> {
+    if win.is_null() {
+        return None;
+    }
+
+    let used = win.get("used_percent").and_then(|v| v.as_f64())?;
+    let remaining = (100.0 - used).clamp(0.0, 100.0) as f32;
+
+    let reset_at = win
+        .get("reset_at")
+        .and_then(|v| v.as_i64())
+        .and_then(|secs| DateTime::from_timestamp(secs, 0))
+        .or_else(|| {
+            win.get("reset_after_seconds")
+                .and_then(|v| v.as_i64())
+                .map(|secs| Utc::now() + chrono::Duration::seconds(secs))
+        });
+
+    let label = win
+        .get("limit_window_seconds")
+        .and_then(|v| v.as_i64())
+        .map(|secs| {
+            let mins = secs / 60;
+            if mins >= 60 * 24 {
+                format!("{}天额度", mins / (60 * 24))
+            } else if mins >= 60 {
+                format!("{}小时额度", mins / 60)
+            } else {
+                default_label.to_string()
+            }
+        })
+        .unwrap_or_else(|| default_label.to_string());
+
+    Some(WindowQuota::new(label, remaining, reset_at))
 }
 
 pub fn find_codex_executable() -> Option<PathBuf> {
@@ -53,10 +202,22 @@ pub fn find_codex_executable() -> Option<PathBuf> {
     Some(resolve_native_codex_exe(&found).unwrap_or(found))
 }
 
+fn find_native_codex_exe_only() -> Option<PathBuf> {
+    let exe = find_codex_executable()?;
+    let is_exe = exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+    if is_exe {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
 /// If `exe` is an npm `.cmd`/`.bat` wrapper (e.g. `codex.cmd`), resolve it to the
-/// underlying native `codex.exe` binary. Running the native binary directly avoids
-/// spawning `cmd.exe -> node.exe -> codex.exe`, where `codex.js` spawns `codex.exe`
-/// without `windowsHide: true` and flashes a visible console window on Windows.
+/// underlying native `codex.exe` binary.
 fn resolve_native_codex_exe(exe: &Path) -> Option<PathBuf> {
     let is_batch = exe
         .extension()
@@ -84,7 +245,6 @@ fn resolve_native_codex_exe(exe: &Path) -> Option<PathBuf> {
 
     for (pkg, triple) in targets {
         let candidates = [
-            // Nested optionalDependency under @openai/codex
             node_modules
                 .join("@openai")
                 .join("codex")
@@ -95,7 +255,6 @@ fn resolve_native_codex_exe(exe: &Path) -> Option<PathBuf> {
                 .join(triple)
                 .join("bin")
                 .join("codex.exe"),
-            // Hoisted optionalDependency under top-level node_modules/@openai
             node_modules
                 .join("@openai")
                 .join(pkg)
@@ -103,7 +262,6 @@ fn resolve_native_codex_exe(exe: &Path) -> Option<PathBuf> {
                 .join(triple)
                 .join("bin")
                 .join("codex.exe"),
-            // Legacy vendor layout directly inside @openai/codex
             node_modules
                 .join("@openai")
                 .join("codex")
@@ -156,7 +314,6 @@ fn query_codex_rate_limits(exe: &PathBuf) -> Result<Value, String> {
     });
 
     let result = (|| -> Result<Value, String> {
-        // 1. JSON-RPC initialize handshake
         let init_req = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -173,7 +330,6 @@ fn query_codex_rate_limits(exe: &PathBuf) -> Result<Value, String> {
 
         wait_for_id(&rx, 1)?;
 
-        // 2. initialized notification
         let initialized_notif = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "initialized"
@@ -182,7 +338,6 @@ fn query_codex_rate_limits(exe: &PathBuf) -> Result<Value, String> {
             .map_err(|e| format!("Write initialized failed: {}", e))?;
         stdin.flush().map_err(|e| format!("Flush initialized failed: {}", e))?;
 
-        // 3. Query account/rateLimits/read
         let read_req = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -348,6 +503,32 @@ mod tests {
         assert!(parsed.status.is_ok());
         assert_eq!(parsed.five_hour.as_ref().unwrap().remaining_percent, 28.0);
         assert_eq!(parsed.weekly.as_ref().unwrap().remaining_percent, 85.0);
+    }
+
+    #[test]
+    fn parses_codex_wham_http_usage() {
+        let sample: Value = serde_json::json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 90,
+                    "limit_window_seconds": 18000,
+                    "reset_after_seconds": 1842,
+                    "reset_at": 1797577668
+                },
+                "secondary_window": {
+                    "used_percent": 61,
+                    "limit_window_seconds": 604800,
+                    "reset_after_seconds": 500244,
+                    "reset_at": 1798076070
+                }
+            }
+        });
+
+        let parsed = parse_wham_usage(&sample);
+        assert!(parsed.status.is_ok());
+        assert_eq!(parsed.five_hour.as_ref().unwrap().remaining_percent, 10.0);
+        assert_eq!(parsed.weekly.as_ref().unwrap().remaining_percent, 39.0);
     }
 
     #[test]

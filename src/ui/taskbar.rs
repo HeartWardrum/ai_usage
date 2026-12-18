@@ -1,8 +1,9 @@
+use crate::ui::WM_APP_FULLSCREEN_ENDED;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -12,7 +13,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect, IsWindowVisible,
-    SetWindowPos, ShowWindowAsync, EVENT_OBJECT_REORDER, EVENT_SYSTEM_CAPTUREEND,
+    PostMessageW, SetWindowPos, ShowWindowAsync, EVENT_OBJECT_REORDER, EVENT_SYSTEM_CAPTUREEND,
     EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_FOREGROUND, GW_HWNDPREV, HWND_TOPMOST, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS,
@@ -228,6 +229,9 @@ pub fn spawn_overlay_watcher(ctrl: OverlayControl) {
                     set_visible_no_activate(hwnd, true);
                     hidden = false;
                     HOOK_BAR_HIDDEN.store(false, Ordering::Relaxed);
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_APP_FULLSCREEN_ENDED, WPARAM(0), LPARAM(0));
+                    }
                 }
 
                 // Keep aligned to taskbar geometry (handles resolution / DPI / taskbar changes).
@@ -315,6 +319,17 @@ fn taskbar_is_exposed(tb: &TaskbarInfo) -> bool {
     } else {
         w >= MIN_EXPOSED_THICKNESS
     }
+}
+
+pub fn is_fullscreen_active(own_hwnd: HWND) -> bool {
+    if is_system_fullscreen_or_game() {
+        return true;
+    }
+    let Some(tb) = find_primary_taskbar() else {
+        return false;
+    };
+    let fg = unsafe { GetForegroundWindow() };
+    !taskbar_is_exposed(&tb) || foreground_covers_primary_monitor(fg, own_hwnd, &tb)
 }
 
 fn is_system_fullscreen_or_game() -> bool {

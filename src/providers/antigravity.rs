@@ -1,41 +1,283 @@
 use crate::model::{ProviderId, ProviderQuota, ProviderStatus, SubPoolQuota, WindowQuota};
-use crate::providers::{build_hidden_command, find_executable};
+use crate::providers::{find_executable, http, run_isolated_single_process};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::Duration;
+use windows::core::PCWSTR;
+use windows::Win32::Security::Credentials::{
+    CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
+};
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(12);
+const HTTP_TIMEOUT_MS: i32 = 10_000;
+const CRED_TARGET: &str = "gemini:antigravity";
+const USER_AGENT: &str = "antigravity/1.6.0 windows/amd64";
+const LOAD_CODE_ASSIST_URL: &str =
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
+const FETCH_MODELS_URL: &str =
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
+const QUOTA_SUMMARY_URL: &str =
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
+
+static CACHED_PROJECT: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn has_antigravity_auth() -> bool {
+    read_keyring_access_token().is_some()
+}
 
 pub fn fetch() -> ProviderQuota {
-    let Some(exe) = find_agy_executable() else {
-        return ProviderQuota::not_installed(
+    // 1. Primary path: run official `agy.exe usage --json` inside a kernel-enforced
+    //    ActiveProcessLimit=1 Job Object so it returns BOTH Gemini 5h and Gemini Weekly
+    //    quotas + reset times, while physically blocking `agy`'s auto_updater from ever
+    //    spawning a detached child / flashing Windows Terminal.
+    if let Some(exe) = find_agy_executable() {
+        let is_exe = exe
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        if is_exe {
+            match run_agy_isolated(&exe, &["usage", "--json"])
+                .or_else(|_| run_agy_isolated(&exe, &["usage", "--output-format", "json"]))
+            {
+                Ok(stdout) => {
+                    let parsed = parse_agy_json(&stdout);
+                    if parsed.status.is_ok() {
+                        return parsed;
+                    }
+                }
+                Err(err) => {
+                    let lower = err.to_lowercase();
+                    if lower.contains("sign in")
+                        || lower.contains("login")
+                        || lower.contains("auth")
+                        || lower.contains("unauthenticated")
+                        || lower.contains("unauthorized")
+                    {
+                        return ProviderQuota::auth_required(
+                            ProviderId::Antigravity,
+                            "请在终端运行 agy 完成登录",
+                        );
+                    }
+                    // Fall through to pure HTTP path as backup
+                }
+            }
+        }
+    }
+
+    // 2. Fallback path: pure direct WinHTTP using Windows Credential Manager token
+    //    (works even when `agy.exe` is not installed).
+    let Some(token) = read_keyring_access_token() else {
+        if find_agy_executable().is_none() {
+            return ProviderQuota::not_installed(
+                ProviderId::Antigravity,
+                "请先安装 Antigravity CLI (agy) 并运行 agy 登录",
+            );
+        }
+        return ProviderQuota::auth_required(
             ProviderId::Antigravity,
-            "请先安装 Antigravity CLI (agy) 并运行 agy 登录",
+            "请先登录 Antigravity App 或在终端运行 agy 登录",
         );
     };
 
-    match run_agy_usage(&exe, &["usage", "--json"])
-        .or_else(|_| run_agy_usage(&exe, &["usage", "--output-format", "json"]))
-    {
-        Ok(stdout) => parse_agy_json(&stdout),
-        Err(err) => {
-            let lower = err.to_lowercase();
-            if lower.contains("sign in")
-                || lower.contains("login")
-                || lower.contains("auth")
-                || lower.contains("unauthenticated")
-                || lower.contains("unauthorized")
-            {
-                ProviderQuota::auth_required(
-                    ProviderId::Antigravity,
-                    "请在终端运行 agy 完成登录",
-                )
-            } else {
-                ProviderQuota::error(ProviderId::Antigravity, err)
+    match fetch_via_http(&token) {
+        Ok(quota) => quota,
+        Err(HttpErr::AuthExpired) => ProviderQuota::auth_required(
+            ProviderId::Antigravity,
+            "登录令牌已过期，请打开 Antigravity 或运行 agy 刷新",
+        ),
+        Err(HttpErr::Other(err)) => ProviderQuota::error(ProviderId::Antigravity, err),
+    }
+}
+
+fn run_agy_isolated(exe: &PathBuf, args: &[&str]) -> Result<String, String> {
+    let (code, stdout, stderr) = run_isolated_single_process(exe, args, CLI_TIMEOUT)?;
+    if code != 0 {
+        let msg = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("`agy usage` exited with code {}", code)
+        };
+        return Err(msg);
+    }
+    if stdout.is_empty() {
+        return Err("`agy usage` returned empty output".to_string());
+    }
+    Ok(stdout)
+}
+
+enum HttpErr {
+    AuthExpired,
+    Other(String),
+}
+
+fn fetch_via_http(access_token: &str) -> Result<ProviderQuota, HttpErr> {
+    let bearer = format!("Bearer {}", access_token);
+    let headers = [
+        ("Authorization", bearer.as_str()),
+        ("Content-Type", "application/json"),
+        ("User-Agent", USER_AGENT),
+    ];
+
+    let project = get_or_fetch_project(&headers)?;
+    let body = match project {
+        Some(ref proj) => serde_json::json!({ "project": proj }).to_string(),
+        None => "{}".to_string(),
+    };
+
+    // 1. Try retrieveUserQuotaSummary (gives 5h + weekly buckets when Gemini group is returned).
+    let mut five_hour: Option<WindowQuota> = None;
+    let mut weekly: Option<WindowQuota> = None;
+    let mut sub_pools: Vec<SubPoolQuota> = Vec::new();
+
+    if let Ok(summary_resp) = http::request(
+        "POST",
+        QUOTA_SUMMARY_URL,
+        &headers,
+        Some(&body),
+        HTTP_TIMEOUT_MS,
+    ) {
+        if summary_resp.status == 401 || summary_resp.status == 403 {
+            return Err(HttpErr::AuthExpired);
+        }
+        if (200..300).contains(&summary_resp.status) {
+            if let Ok(root) = serde_json::from_str::<Value>(&summary_resp.body) {
+                if let Some(groups) = root.get("groups").and_then(|v| v.as_array()) {
+                    extract_google_groups(groups, &mut five_hour, &mut weekly, &mut sub_pools);
+                }
             }
         }
+    }
+
+    // 2. If Gemini 5h wasn't present in retrieveUserQuotaSummary, fetch from fetchAvailableModels.
+    if five_hour.is_none() {
+        let models_resp = http::request(
+            "POST",
+            FETCH_MODELS_URL,
+            &headers,
+            Some(&body),
+            HTTP_TIMEOUT_MS,
+        )
+        .map_err(HttpErr::Other)?;
+
+        if models_resp.status == 401 || models_resp.status == 403 {
+            return Err(HttpErr::AuthExpired);
+        }
+        if !(200..300).contains(&models_resp.status) {
+            return Err(HttpErr::Other(format!(
+                "Antigravity 接口返回 HTTP {}",
+                models_resp.status
+            )));
+        }
+
+        let root: Value = serde_json::from_str(&models_resp.body)
+            .map_err(|e| HttpErr::Other(format!("Antigravity 响应解析失败: {}", e)))?;
+
+        if let Some(win) = parse_gemini_5h_from_models(&root) {
+            five_hour = Some(win);
+        }
+    }
+
+    if five_hour.is_none() && weekly.is_none() {
+        return Err(HttpErr::Other("未从 Antigravity 接口获取到有效额度".to_string()));
+    }
+
+    Ok(ProviderQuota {
+        id: ProviderId::Antigravity,
+        status: ProviderStatus::Ok,
+        five_hour,
+        weekly,
+        sub_pools,
+        updated_at: Some(Utc::now()),
+    })
+}
+
+fn get_or_fetch_project(headers: &[(&str, &str)]) -> Result<Option<String>, HttpErr> {
+    if let Ok(guard) = CACHED_PROJECT.lock() {
+        if let Some(ref proj) = *guard {
+            return Ok(Some(proj.clone()));
+        }
+    }
+
+    let resp = http::request(
+        "POST",
+        LOAD_CODE_ASSIST_URL,
+        headers,
+        Some(r#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#),
+        HTTP_TIMEOUT_MS,
+    )
+    .map_err(HttpErr::Other)?;
+
+    if resp.status == 401 || resp.status == 403 {
+        return Err(HttpErr::AuthExpired);
+    }
+    if !(200..300).contains(&resp.status) {
+        return Ok(None);
+    }
+
+    if let Ok(root) = serde_json::from_str::<Value>(&resp.body) {
+        if let Some(proj) = root
+            .get("cloudaicompanionProject")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(mut guard) = CACHED_PROJECT.lock() {
+                *guard = Some(proj.to_string());
+            }
+            return Ok(Some(proj.to_string()));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Read the Antigravity OAuth access token from Windows Credential Manager (`gemini:antigravity`).
+fn read_keyring_access_token() -> Option<String> {
+    let target: Vec<u16> = CRED_TARGET
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
+
+    unsafe {
+        if CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, 0, &mut cred_ptr).is_err()
+            || cred_ptr.is_null()
+        {
+            return None;
+        }
+        let cred = &*cred_ptr;
+        let blob = if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
+            None
+        } else {
+            let bytes =
+                std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
+            let text = if bytes.len() >= 2 && bytes[1] == 0 {
+                let u16s: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+            } else {
+                String::from_utf8_lossy(bytes).to_string()
+            };
+            Some(text.trim_matches('\0').trim().to_string())
+        };
+        CredFree(cred_ptr as *const std::ffi::c_void);
+
+        let raw = blob?;
+        let root: Value = serde_json::from_str(&raw).ok()?;
+        let tok = root
+            .pointer("/token/access_token")
+            .or_else(|| root.get("access_token"))
+            .or_else(|| root.get("accessToken"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        Some(tok)
     }
 }
 
@@ -45,7 +287,13 @@ pub fn find_agy_executable() -> Option<PathBuf> {
         extras.push(local.join("agy").join("bin").join("agy.exe"));
         extras.push(local.join("agy").join("agy.exe"));
         extras.push(local.join("Programs").join("antigravity").join("agy.exe"));
-        extras.push(local.join("Programs").join("antigravity").join("bin").join("agy.exe"));
+        extras.push(
+            local
+                .join("Programs")
+                .join("antigravity")
+                .join("bin")
+                .join("agy.exe"),
+        );
         extras.push(local.join("antigravity").join("bin").join("agy.exe"));
         extras.push(local.join("antigravity-cli").join("agy.exe"));
     }
@@ -56,57 +304,37 @@ pub fn find_agy_executable() -> Option<PathBuf> {
     find_executable(&["agy.exe", "agy.cmd"], &extras)
 }
 
-fn run_agy_usage(exe: &PathBuf, args: &[&str]) -> Result<String, String> {
-    let mut child = build_hidden_command(exe, args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to start `agy`: {}", e))?;
+pub fn parse_gemini_5h_from_models(root: &Value) -> Option<WindowQuota> {
+    let models = root.get("models")?.as_object()?;
+    let mut lowest: Option<(f32, Option<DateTime<Utc>>)> = None;
 
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if start.elapsed() >= CLI_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("`agy usage` timed out".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(40));
-            }
-            Err(e) => return Err(format!("Failed waiting for `agy`: {}", e)),
+    for (model_id, info) in models {
+        let lower = model_id.to_lowercase();
+        if !lower.starts_with("gemini-") {
+            continue;
+        }
+        let Some(quota_info) = info.get("quotaInfo") else {
+            continue;
+        };
+        let Some(pct) = extract_remaining_percent(quota_info) else {
+            continue;
+        };
+        let reset_at = quota_info
+            .get("resetTime")
+            .or_else(|| quota_info.get("reset_time"))
+            .and_then(parse_timestamp);
+
+        match lowest {
+            Some((prev, _)) if pct >= prev => {}
+            _ => lowest = Some((pct, reset_at)),
         }
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Failed reading `agy` output: {}", e))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    if !output.status.success() {
-        let msg = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("`agy usage` exited with {}", output.status)
-        };
-        return Err(msg);
-    }
-
-    if stdout.is_empty() {
-        return Err("`agy usage` returned empty output".to_string());
-    }
-
-    Ok(stdout)
+    lowest.map(|(pct, reset_at)| WindowQuota::new("5小时额度", pct, reset_at))
 }
 
+#[allow(dead_code)]
 pub fn parse_agy_json(raw: &str) -> ProviderQuota {
-    // Some CLIs print warnings before JSON; locate the first '{'.
     let json_slice = match raw.find('{') {
         Some(idx) => &raw[idx..],
         None => {
@@ -127,11 +355,6 @@ pub fn parse_agy_json(raw: &str) -> ProviderQuota {
         }
     };
 
-    // Support multiple envelope layouts:
-    // 1. { command: { data: { groups: [...] } } }
-    // 2. { data: { groups: [...] } }
-    // 3. { response: { groups: [...] } }
-    // 4. { groups: [...] }
     let groups = root
         .pointer("/command/data/groups")
         .or_else(|| root.pointer("/result/data/groups"))
@@ -142,7 +365,6 @@ pub fn parse_agy_json(raw: &str) -> ProviderQuota {
         .and_then(|v| v.as_array());
 
     let Some(groups) = groups else {
-        // Check for an explicit error message in the JSON payload.
         if let Some(err_msg) = root
             .pointer("/error/message")
             .or_else(|| root.get("error"))
@@ -160,19 +382,33 @@ pub fn parse_agy_json(raw: &str) -> ProviderQuota {
     let mut five_hour: Option<WindowQuota> = None;
     let mut weekly: Option<WindowQuota> = None;
     let mut sub_pools: Vec<SubPoolQuota> = Vec::new();
+    extract_google_groups(groups, &mut five_hour, &mut weekly, &mut sub_pools);
 
-    // Filter to Google's own Gemini model group only (exclude third-party Claude/GPT pools).
-    let google_groups: Vec<&Value> = groups
-        .iter()
-        .filter(|g| is_google_model_group(g))
-        .collect();
-    let target_groups: Vec<&Value> = if !google_groups.is_empty() {
-        google_groups
-    } else {
-        groups.iter().take(1).collect()
-    };
+    if five_hour.is_none() && weekly.is_none() {
+        return ProviderQuota::error(
+            ProviderId::Antigravity,
+            "No active quota buckets reported by `agy`",
+        );
+    }
 
-    for group in target_groups {
+    ProviderQuota {
+        id: ProviderId::Antigravity,
+        status: ProviderStatus::Ok,
+        five_hour,
+        weekly,
+        sub_pools,
+        updated_at: Some(Utc::now()),
+    }
+}
+
+fn extract_google_groups(
+    groups: &[Value],
+    five_hour: &mut Option<WindowQuota>,
+    weekly: &mut Option<WindowQuota>,
+    sub_pools: &mut Vec<SubPoolQuota>,
+) {
+    // Only extract Google's own Gemini model group (exclude third-party Claude/GPT pools).
+    for group in groups.iter().filter(|g| is_google_model_group(g)) {
         let group_name = group
             .get("displayName")
             .or_else(|| group.get("display_name"))
@@ -196,16 +432,12 @@ pub fn parse_agy_json(raw: &str) -> ProviderQuota {
             {
                 continue;
             }
-
             if is_third_party_bucket(bucket) {
                 continue;
             }
-
-            let remaining_pct = extract_remaining_percent(bucket);
-            let Some(remaining_pct) = remaining_pct else {
+            let Some(remaining_pct) = extract_remaining_percent(bucket) else {
                 continue;
             };
-
             let reset_at = bucket
                 .get("reset_time")
                 .or_else(|| bucket.get("resetTime"))
@@ -214,17 +446,16 @@ pub fn parse_agy_json(raw: &str) -> ProviderQuota {
             let window_hint = bucket
                 .get("window")
                 .or_else(|| bucket.get("id"))
+                .or_else(|| bucket.get("bucketId"))
                 .or_else(|| bucket.get("description"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_lowercase();
 
-            let is_weekly = classify_is_weekly(&window_hint, reset_at);
-
-            if is_weekly {
-                update_min_window(&mut weekly, "每周额度", remaining_pct, reset_at);
+            if classify_is_weekly(&window_hint, reset_at) {
+                update_min_window(weekly, "每周额度", remaining_pct, reset_at);
             } else {
-                update_min_window(&mut five_hour, "5小时额度", remaining_pct, reset_at);
+                update_min_window(five_hour, "5小时额度", remaining_pct, reset_at);
                 match group_lowest_5h {
                     Some((prev, _)) if remaining_pct >= prev => {}
                     _ => group_lowest_5h = Some((remaining_pct, reset_at)),
@@ -239,22 +470,6 @@ pub fn parse_agy_json(raw: &str) -> ProviderQuota {
                 reset_at,
             });
         }
-    }
-
-    if five_hour.is_none() && weekly.is_none() {
-        return ProviderQuota::error(
-            ProviderId::Antigravity,
-            "No active quota buckets reported by `agy`",
-        );
-    }
-
-    ProviderQuota {
-        id: ProviderId::Antigravity,
-        status: ProviderStatus::Ok,
-        five_hour,
-        weekly,
-        sub_pools,
-        updated_at: Some(Utc::now()),
     }
 }
 
@@ -328,10 +543,10 @@ fn is_google_model_group(group: &Value) -> bool {
     if name.contains("gemini") || name.contains("google") {
         return true;
     }
-    // Fallback: check bucket ids (e.g. "gemini-weekly", "gemini-5h")
     if let Some(buckets) = group.get("buckets").and_then(|v| v.as_array()) {
         return buckets.iter().any(|b| {
             b.get("id")
+                .or_else(|| b.get("bucketId"))
                 .and_then(|v| v.as_str())
                 .map(|id| id.to_lowercase().starts_with("gemini"))
                 .unwrap_or(false)
@@ -343,6 +558,7 @@ fn is_google_model_group(group: &Value) -> bool {
 fn is_third_party_bucket(bucket: &Value) -> bool {
     let id = bucket
         .get("id")
+        .or_else(|| bucket.get("bucketId"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_lowercase();
@@ -416,5 +632,23 @@ mod tests {
         assert!((parsed.five_hour.as_ref().unwrap().remaining_percent - 86.3).abs() < 0.1);
         assert!((parsed.weekly.as_ref().unwrap().remaining_percent - 73.4).abs() < 0.1);
         assert_eq!(parsed.sub_pools.len(), 1);
+    }
+
+    #[test]
+    fn parses_gemini_5h_from_fetch_available_models() {
+        let sample: Value = serde_json::json!({
+            "models": {
+                "claude-opus-5-5-high": {
+                    "quotaInfo": { "remainingFraction": 1.0, "resetTime": "2026-12-18T11:40:33Z" }
+                },
+                "gemini-4-hydrogen-sonar": {
+                    "quotaInfo": { "remainingFraction": 0.963, "resetTime": "2026-12-18T11:28:06Z" }
+                }
+            }
+        });
+
+        let win = parse_gemini_5h_from_models(&sample).unwrap();
+        assert!((win.remaining_percent - 96.3).abs() < 0.1);
+        assert!(win.reset_at.is_some());
     }
 }
