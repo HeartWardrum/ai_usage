@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const BAR_WIDTH_DIP: i32 = 282;
-pub const BAR_HEIGHT_DIP: i32 = 38;
+pub const BAR_HEIGHT_DIP: i32 = 44;
 
 const TIMER_REFRESH: usize = 1;
 const TIMER_COUNTDOWN_TICK: usize = 2;
@@ -90,6 +90,10 @@ struct BarState {
     fmt_pct: IDWriteTextFormat,
     fmt_reset: IDWriteTextFormat,
     fmt_msg: IDWriteTextFormat,
+    fmt_lg_label: IDWriteTextFormat,
+    fmt_lg_pct: IDWriteTextFormat,
+    fmt_lg_reset: IDWriteTextFormat,
+    fmt_lg_msg: IDWriteTextFormat,
     shared: Arc<SharedAppState>,
     overlay: OverlayControl,
     _zorder_hooks: ZOrderHooks,
@@ -188,6 +192,34 @@ pub fn create_bar_window(
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     )?;
+    let fmt_lg_label = d2d.create_text_format(
+        "Microsoft YaHei UI",
+        11.5,
+        DWRITE_FONT_WEIGHT_MEDIUM,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    )?;
+    let fmt_lg_pct = d2d.create_text_format(
+        "Microsoft YaHei UI",
+        12.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    )?;
+    let fmt_lg_reset = d2d.create_text_format(
+        "Microsoft YaHei UI",
+        10.5,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    )?;
+    let fmt_lg_msg = d2d.create_text_format(
+        "Microsoft YaHei UI",
+        11.5,
+        DWRITE_FONT_WEIGHT_MEDIUM,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    )?;
 
     let overlay = OverlayControl {
         bar_hwnd_raw: hwnd.0 as isize,
@@ -208,6 +240,10 @@ pub fn create_bar_window(
         fmt_pct,
         fmt_reset,
         fmt_msg,
+        fmt_lg_label,
+        fmt_lg_pct,
+        fmt_lg_reset,
+        fmt_lg_msg,
         shared: shared.clone(),
         overlay: overlay.clone(),
         _zorder_hooks: zorder_hooks,
@@ -377,8 +413,8 @@ impl BarState {
                     self.draw_provider_row(
                         &rt,
                         &snapshot.antigravity,
-                        3.0,
-                        15.0,
+                        4.0,
+                        17.0,
                         palette.ag_badge,
                         &palette,
                         show_used,
@@ -386,30 +422,26 @@ impl BarState {
                     self.draw_provider_row(
                         &rt,
                         &snapshot.codex,
-                        20.0,
-                        15.0,
+                        23.0,
+                        17.0,
                         palette.cx_badge,
                         &palette,
                         show_used,
                     );
                 }
                 (true, false) => {
-                    self.draw_provider_row(
+                    self.draw_single_provider_large(
                         &rt,
                         &snapshot.antigravity,
-                        11.5,
-                        15.0,
                         palette.ag_badge,
                         &palette,
                         show_used,
                     );
                 }
                 (false, true) => {
-                    self.draw_provider_row(
+                    self.draw_single_provider_large(
                         &rt,
                         &snapshot.codex,
-                        11.5,
-                        15.0,
                         palette.cx_badge,
                         &palette,
                         show_used,
@@ -421,6 +453,142 @@ impl BarState {
             if rt.EndDraw(None, None).is_err() {
                 *self.rt.borrow_mut() = None;
             }
+        }
+    }
+
+    fn draw_single_provider_large(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        provider: &ProviderQuota,
+        badge_color: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+        palette: &ThemePalette,
+        show_used: bool,
+    ) {
+        let icon_size = 24.0;
+        let icon_y = (BAR_HEIGHT_DIP as f32 - icon_size) / 2.0;
+        draw_provider_icon(
+            &self.d2d.d2d_factory,
+            rt,
+            provider.id,
+            10.0,
+            icon_y,
+            icon_size,
+            badge_color,
+        );
+
+        if !provider.status.is_ok() {
+            let short_status = match &provider.status {
+                crate::model::ProviderStatus::Loading => "加载中...",
+                crate::model::ProviderStatus::NotInstalled(_) => "未安装 CLI",
+                crate::model::ProviderStatus::AuthRequired(_) => "需要登录",
+                crate::model::ProviderStatus::Error(_) => "暂不可用",
+                crate::model::ProviderStatus::Ok => "",
+            };
+            draw_text(
+                rt,
+                short_status,
+                &self.fmt_lg_msg,
+                42.0,
+                0.0,
+                BAR_WIDTH_DIP as f32 - 8.0,
+                BAR_HEIGHT_DIP as f32,
+                palette.text_secondary,
+            );
+            return;
+        }
+
+        self.draw_large_window_row(
+            rt,
+            "5时",
+            provider.five_hour.as_ref(),
+            2.0,
+            20.0,
+            palette,
+            show_used,
+        );
+        self.draw_large_window_row(
+            rt,
+            "周",
+            provider.weekly.as_ref(),
+            22.0,
+            20.0,
+            palette,
+            show_used,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_large_window_row(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        label: &str,
+        window: Option<&crate::model::WindowQuota>,
+        row_y: f32,
+        row_h: f32,
+        palette: &ThemePalette,
+        show_used: bool,
+    ) {
+        draw_text(
+            rt,
+            label,
+            &self.fmt_lg_label,
+            42.0,
+            row_y,
+            66.0,
+            row_y + row_h,
+            palette.text_secondary,
+        );
+
+        let bat_h = 13.5;
+        let bat_y = row_y + (row_h - bat_h) / 2.0;
+        let (fill_pct, fill_color, pct_text, reset_text) = if let Some(w) = window {
+            let display_pct = w.display_percent(show_used);
+            let color = palette.bar_fill_color(w.remaining_percent);
+            (
+                Some(display_pct),
+                color,
+                format!("{:.0}%", display_pct),
+                w.reset_clock_compact(),
+            )
+        } else {
+            (None, palette.muted_fill, "--".to_string(), String::new())
+        };
+
+        draw_battery_gauge(
+            rt,
+            68.0,
+            bat_y,
+            66.0,
+            bat_h,
+            5,
+            fill_pct,
+            fill_color,
+            palette.text_secondary,
+            palette.track_bg,
+        );
+
+        draw_text(
+            rt,
+            &pct_text,
+            &self.fmt_lg_pct,
+            136.0,
+            row_y,
+            176.0,
+            row_y + row_h,
+            palette.text_primary,
+        );
+
+        if !reset_text.is_empty() {
+            draw_text(
+                rt,
+                &reset_text,
+                &self.fmt_lg_reset,
+                182.0,
+                row_y,
+                276.0,
+                row_y + row_h,
+                palette.text_secondary,
+            );
         }
     }
 
