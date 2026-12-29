@@ -1,22 +1,26 @@
-use crate::ui::WM_APP_FULLSCREEN_ENDED;
+use crate::ui::{WM_APP_FOREGROUND_CHANGED, WM_APP_FULLSCREEN_ENDED};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect, IsWindowVisible,
-    PostMessageW, SetWindowPos, ShowWindowAsync, EVENT_OBJECT_REORDER, EVENT_SYSTEM_CAPTUREEND,
-    EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_FOREGROUND, GW_HWNDPREV, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS,
+    FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetWindowPos, ShowWindowAsync,
+    EVENT_OBJECT_REORDER, EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTURESTART,
+    EVENT_SYSTEM_FOREGROUND, GW_HWNDPREV, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 const CHECK_INTERVAL: Duration = Duration::from_millis(250);
@@ -71,6 +75,91 @@ impl Drop for ZOrderHooks {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundTarget {
+    Antigravity,
+    Codex,
+    /// Our own UI / taskbar / popup menu — keep current foreground provider unchanged.
+    SelfUi,
+    Other,
+}
+
+/// Classify the current foreground window for desktop-app auto-follow mode.
+pub fn classify_foreground_window(fg: HWND) -> ForegroundTarget {
+    if fg.0.is_null() {
+        return ForegroundTarget::Other;
+    }
+
+    let mut pid: u32 = 0;
+    unsafe {
+        let _ = GetWindowThreadProcessId(fg, Some(&mut pid));
+    }
+    if pid == 0 {
+        return ForegroundTarget::Other;
+    }
+    if pid == std::process::id() {
+        return ForegroundTarget::SelfUi;
+    }
+
+    if let Some(cls) = class_name(fg) {
+        if cls == "#32768"
+            || cls == "Shell_TrayWnd"
+            || cls == "Shell_SecondaryTrayWnd"
+            || cls == "NotifyIconOverflowWindow"
+            || cls == "TopLevelWindowForOverflowXamlIsland"
+        {
+            return ForegroundTarget::SelfUi;
+        }
+        if cls == "Progman" || cls == "WorkerW" {
+            return ForegroundTarget::Other;
+        }
+    }
+
+    let Some(path) = query_process_image_path(pid) else {
+        return ForegroundTarget::Other;
+    };
+    classify_desktop_exe_path(&path)
+}
+
+fn classify_desktop_exe_path(path: &str) -> ForegroundTarget {
+    let lower = path.to_lowercase();
+    let file_name = lower
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(lower.as_str());
+
+    if file_name == "antigravity.exe" || file_name.starts_with("antigravity ") {
+        return ForegroundTarget::Antigravity;
+    }
+    if file_name == "codex.exe"
+        || (file_name == "chatgpt.exe" && lower.contains("openai.codex"))
+    {
+        return ForegroundTarget::Codex;
+    }
+    ForegroundTarget::Other
+}
+
+fn query_process_image_path(pid: u32) -> Option<String> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if ok && len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        } else {
+            None
+        }
+    }
+}
+
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -84,14 +173,21 @@ unsafe extern "system" fn win_event_proc(
     if event == EVENT_OBJECT_REORDER && id_object != 0 {
         return;
     }
-    if !HOOK_BAR_ENABLED.load(Ordering::Relaxed) || HOOK_BAR_HIDDEN.load(Ordering::Relaxed) {
-        return;
-    }
     let bar_raw = HOOK_BAR_HWND.load(Ordering::Relaxed);
     if bar_raw == 0 {
         return;
     }
     let bar_hwnd = HWND(bar_raw as *mut std::ffi::c_void);
+
+    // Notify the bar window immediately whenever the foreground window changes
+    // so auto-follow mode can switch/show/hide with zero polling delay.
+    if event == EVENT_SYSTEM_FOREGROUND {
+        let _ = PostMessageW(bar_hwnd, WM_APP_FOREGROUND_CHANGED, WPARAM(0), LPARAM(0));
+    }
+
+    if !HOOK_BAR_ENABLED.load(Ordering::Relaxed) || HOOK_BAR_HIDDEN.load(Ordering::Relaxed) {
+        return;
+    }
     if hwnd == bar_hwnd || !IsWindowVisible(bar_hwnd).as_bool() {
         return;
     }
@@ -115,6 +211,7 @@ pub struct OverlayControl {
     pub bar_hwnd_raw: isize,
     pub left_offset_dip: Arc<AtomicI32>,
     pub enabled: Arc<AtomicBool>,
+    pub follow_visible: Arc<AtomicBool>,
     pub dragging: Arc<AtomicBool>,
     pub stop: Arc<AtomicBool>,
 }
@@ -190,7 +287,8 @@ pub fn spawn_overlay_watcher(ctrl: OverlayControl) {
                 continue;
             }
 
-            let enabled = ctrl.enabled.load(Ordering::Relaxed);
+            let enabled =
+                ctrl.enabled.load(Ordering::Relaxed) && ctrl.follow_visible.load(Ordering::Relaxed);
             HOOK_BAR_ENABLED.store(enabled, Ordering::Relaxed);
             if !enabled {
                 if !hidden {
@@ -404,6 +502,47 @@ fn raise_without_activation(hwnd: HWND) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_desktop_exe_paths() {
+        assert_eq!(
+            classify_desktop_exe_path(
+                r"C:\Users\th952\AppData\Local\Programs\antigravity\Antigravity.exe"
+            ),
+            ForegroundTarget::Antigravity
+        );
+        assert_eq!(
+            classify_desktop_exe_path(r"D:\tool\Antigravity IDE\Antigravity IDE.exe"),
+            ForegroundTarget::Antigravity
+        );
+        assert_eq!(
+            classify_desktop_exe_path(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\Codex.exe"
+            ),
+            ForegroundTarget::Codex
+        );
+        assert_eq!(
+            classify_desktop_exe_path(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe"
+            ),
+            ForegroundTarget::Codex
+        );
+        assert_eq!(
+            classify_desktop_exe_path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            ForegroundTarget::Other
+        );
+        assert_eq!(
+            classify_desktop_exe_path(
+                r"C:\Program Files\WindowsApps\OpenAI.ChatGPT_1.0\app\ChatGPT.exe"
+            ),
+            ForegroundTarget::Other
         );
     }
 }

@@ -31,6 +31,9 @@ pub struct AppConfig {
     pub show_antigravity: bool,
     /// Show Codex quota.
     pub show_codex: bool,
+    /// Automatically show only the active foreground desktop app (Antigravity / Codex)
+    /// and hide the taskbar bar when neither is in the foreground.
+    pub follow_foreground_app: bool,
 }
 
 impl Default for AppConfig {
@@ -45,6 +48,7 @@ impl Default for AppConfig {
             setup_skipped: false,
             show_antigravity: true,
             show_codex: true,
+            follow_foreground_app: true,
         }
     }
 }

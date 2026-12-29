@@ -175,8 +175,8 @@ impl PopupWindow {
                 let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut PopupState;
                 if !ptr.is_null() {
                     let state = &*ptr;
-                    let cfg = state.shared.config.lock().unwrap();
-                    popup_height_dip(cfg.show_antigravity, cfg.show_codex)
+                    let (show_ag, show_cx) = state.shared.effective_popup_providers();
+                    popup_height_dip(show_ag, show_cx)
                 } else {
                     POPUP_H_TWO_DIP
                 }
@@ -252,11 +252,8 @@ impl PopupState {
 
         let palette = ThemePalette::for_popup();
         let snapshot = self.shared.snapshot.lock().unwrap().clone();
-        let (show_used, show_ag, show_cx) = {
-            let cfg = self.shared.config.lock().unwrap();
-            (cfg.show_used_percent, cfg.show_antigravity, cfg.show_codex)
-        };
-        let show_ag = show_ag || !show_cx;
+        let show_used = self.shared.config.lock().unwrap().show_used_percent;
+        let (show_ag, show_cx) = self.shared.effective_popup_providers();
         let is_refreshing = self.shared.refreshing.load(Ordering::Relaxed);
         let hover_refresh = *self.hover_refresh.borrow();
 

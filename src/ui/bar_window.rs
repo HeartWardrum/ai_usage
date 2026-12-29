@@ -3,15 +3,16 @@ use crate::model::{ProviderQuota, QuotaSnapshot};
 use crate::theme::ThemePalette;
 use crate::ui::popup_window::PopupWindow;
 use crate::ui::setup_window::{self, SetupWindow};
-use crate::ui::taskbar::{self, OverlayControl, ZOrderHooks};
+use crate::ui::taskbar::{self, ForegroundTarget, OverlayControl, ZOrderHooks};
 use crate::ui::tray::{self, MenuAction};
 use crate::ui::{
     apply_win11_corners, draw_battery_gauge, draw_provider_icon, draw_rounded_rect, draw_text,
-    to_wide, window_dpi_scale, D2DContext, WM_APP_DATA_UPDATED, WM_APP_FULLSCREEN_ENDED,
-    WM_APP_REFRESH_REQUEST, WM_APP_TRAY,
+    to_wide, window_dpi_scale, D2DContext, WM_APP_DATA_UPDATED, WM_APP_FOREGROUND_CHANGED,
+    WM_APP_FULLSCREEN_ENDED, WM_APP_REFRESH_REQUEST, WM_APP_TRAY,
 };
+use chrono::Utc;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -27,14 +28,14 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTS
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SWP_NOACTIVATE,
-    SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const BAR_WIDTH_DIP: i32 = 282;
@@ -43,10 +44,42 @@ pub const BAR_HEIGHT_DIP: i32 = 38;
 const TIMER_REFRESH: usize = 1;
 const TIMER_COUNTDOWN_TICK: usize = 2;
 
+pub const FG_NONE: u8 = 0;
+pub const FG_ANTIGRAVITY: u8 = 1;
+pub const FG_CODEX: u8 = 2;
+
 pub struct SharedAppState {
     pub snapshot: Mutex<QuotaSnapshot>,
     pub config: Mutex<AppConfig>,
     pub refreshing: AtomicBool,
+    pub active_foreground: AtomicU8,
+}
+
+impl SharedAppState {
+    pub fn effective_bar_providers(&self) -> (bool, bool) {
+        let cfg = self.config.lock().unwrap();
+        if cfg.follow_foreground_app {
+            match self.active_foreground.load(Ordering::Relaxed) {
+                FG_ANTIGRAVITY => (cfg.show_antigravity, false),
+                FG_CODEX => (false, cfg.show_codex),
+                _ => (false, false),
+            }
+        } else {
+            (cfg.show_antigravity || !cfg.show_codex, cfg.show_codex)
+        }
+    }
+
+    pub fn effective_popup_providers(&self) -> (bool, bool) {
+        let cfg = self.config.lock().unwrap();
+        if cfg.follow_foreground_app {
+            match self.active_foreground.load(Ordering::Relaxed) {
+                FG_ANTIGRAVITY if cfg.show_antigravity => return (true, false),
+                FG_CODEX if cfg.show_codex => return (false, true),
+                _ => {}
+            }
+        }
+        (cfg.show_antigravity || !cfg.show_codex, cfg.show_codex)
+    }
 }
 
 struct BarState {
@@ -88,9 +121,9 @@ pub fn create_bar_window(
         RegisterClassW(&wc);
     }
 
-    let (initial_offset, initial_show_bar) = {
+    let (initial_offset, initial_show_bar, initial_follow) = {
         let cfg = shared.config.lock().unwrap();
-        (cfg.left_offset_dip, cfg.show_taskbar_bar)
+        (cfg.left_offset_dip, cfg.show_taskbar_bar, cfg.follow_foreground_app)
     };
     let hwnd = unsafe {
         CreateWindowExW(
@@ -160,11 +193,12 @@ pub fn create_bar_window(
         bar_hwnd_raw: hwnd.0 as isize,
         left_offset_dip: Arc::new(AtomicI32::new(initial_offset)),
         enabled: Arc::new(AtomicBool::new(initial_show_bar)),
+        follow_visible: Arc::new(AtomicBool::new(!initial_follow)),
         dragging: Arc::new(AtomicBool::new(false)),
         stop: Arc::new(AtomicBool::new(false)),
     };
 
-    let zorder_hooks = ZOrderHooks::install(hwnd, initial_show_bar);
+    let zorder_hooks = ZOrderHooks::install(hwnd, initial_show_bar && !initial_follow);
 
     let state = Box::new(BarState {
         hwnd,
@@ -201,7 +235,7 @@ pub fn create_bar_window(
     // Position onto Win11 taskbar and show without stealing focus
     taskbar::snap_bar_to_taskbar(hwnd, initial_offset);
     unsafe {
-        if initial_show_bar {
+        if initial_show_bar && overlay.follow_visible.load(Ordering::Relaxed) {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         let interval_ms = (shared.config.lock().unwrap().refresh_interval_secs.max(30)) * 1000;
@@ -209,11 +243,29 @@ pub fn create_bar_window(
         SetTimer(hwnd, TIMER_COUNTDOWN_TICK, 30_000, None);
     }
 
-    // Spawn 150ms taskbar z-order & fullscreen watcher
+    // Spawn taskbar z-order & fullscreen watcher
     taskbar::spawn_overlay_watcher(overlay.clone());
 
-    // Trigger initial background fetch immediately
-    trigger_background_refresh(hwnd, shared.clone());
+    // Immediately match current foreground window (and fetch its quota if visible).
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BarState;
+        if !ptr.is_null() {
+            let state = &*ptr;
+            state.sync_foreground_state();
+        }
+    }
+
+    // If follow mode is active and neither app is currently foreground, mark refresh deferred
+    // so switching to either desktop app triggers an immediate fetch without startup waste.
+    if initial_follow && shared.effective_bar_providers() == (false, false) {
+        unsafe {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BarState;
+            if !ptr.is_null() {
+                let state = &*ptr;
+                *state.deferred_refresh.borrow_mut() = true;
+            }
+        }
+    }
 
     // Open CLI onboarding guide if requested or if a CLI is missing and not skipped.
     let should_show_setup = {
@@ -224,7 +276,8 @@ pub fn create_bar_window(
         unsafe {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BarState;
             if !ptr.is_null() {
-                (*ptr).open_setup_guide();
+                let state = &*ptr;
+                state.open_setup_guide();
             }
         }
     }
@@ -232,20 +285,42 @@ pub fn create_bar_window(
     Ok((hwnd, overlay))
 }
 
-pub fn trigger_background_refresh(bar_hwnd: HWND, shared: Arc<SharedAppState>) {
+pub fn trigger_background_refresh(bar_hwnd: HWND, shared: Arc<SharedAppState>, force_all: bool) {
     if shared.refreshing.swap(true, Ordering::SeqCst) {
         return;
     }
+
+    let (demo, fetch_ag, fetch_cx) = {
+        let cfg = shared.config.lock().unwrap();
+        let (ag, cx) = if !cfg.demo_mode && !force_all && cfg.follow_foreground_app {
+            match shared.active_foreground.load(Ordering::Relaxed) {
+                FG_ANTIGRAVITY => (cfg.show_antigravity, false),
+                FG_CODEX => (false, cfg.show_codex),
+                _ => (false, false),
+            }
+        } else {
+            (cfg.show_antigravity || !cfg.show_codex, cfg.show_codex)
+        };
+        (cfg.demo_mode, ag, cx)
+    };
+
+    if !demo && !fetch_ag && !fetch_cx {
+        shared.refreshing.store(false, Ordering::SeqCst);
+        return;
+    }
+
     let hwnd_raw = bar_hwnd.0 as isize;
     std::thread::spawn(move || {
-        let (demo, show_ag, show_cx) = {
-            let cfg = shared.config.lock().unwrap();
-            (cfg.demo_mode, cfg.show_antigravity, cfg.show_codex)
-        };
-        let snapshot = crate::providers::fetch_all(demo, show_ag, show_cx);
+        let snapshot = crate::providers::fetch_all(demo, fetch_ag, fetch_cx);
         {
             let mut guard = shared.snapshot.lock().unwrap();
-            *guard = snapshot;
+            if demo || fetch_ag {
+                guard.antigravity = snapshot.antigravity;
+            }
+            if demo || fetch_cx {
+                guard.codex = snapshot.codex;
+            }
+            guard.is_demo = snapshot.is_demo;
         }
         shared.refreshing.store(false, Ordering::SeqCst);
         unsafe {
@@ -275,11 +350,8 @@ impl BarState {
 
         let palette = ThemePalette::for_taskbar();
         let snapshot = self.shared.snapshot.lock().unwrap().clone();
-        let (show_used, show_ag, show_cx) = {
-            let cfg = self.shared.config.lock().unwrap();
-            (cfg.show_used_percent, cfg.show_antigravity, cfg.show_codex)
-        };
-        let show_ag = show_ag || !show_cx;
+        let show_used = self.shared.config.lock().unwrap().show_used_percent;
+        let (show_ag, show_cx) = self.shared.effective_bar_providers();
 
         let w = BAR_WIDTH_DIP as f32;
         let h = BAR_HEIGHT_DIP as f32;
@@ -548,12 +620,81 @@ impl BarState {
         }
     }
 
+    fn sync_foreground_state(&self) {
+        let fg = unsafe { GetForegroundWindow() };
+        let target = taskbar::classify_foreground_window(fg);
+        let prev_fg = self.shared.active_foreground.load(Ordering::Relaxed);
+        let new_fg = match target {
+            ForegroundTarget::Antigravity => FG_ANTIGRAVITY,
+            ForegroundTarget::Codex => FG_CODEX,
+            ForegroundTarget::SelfUi => prev_fg,
+            ForegroundTarget::Other => FG_NONE,
+        };
+        if new_fg != prev_fg {
+            self.shared
+                .active_foreground
+                .store(new_fg, Ordering::SeqCst);
+        }
+
+        let (show_bar_cfg, offset_dip, interval_secs, follow_enabled) = {
+            let cfg = self.shared.config.lock().unwrap();
+            (
+                cfg.show_taskbar_bar,
+                cfg.left_offset_dip,
+                cfg.refresh_interval_secs.max(30),
+                cfg.follow_foreground_app,
+            )
+        };
+
+        let (show_ag, show_cx) = self.shared.effective_bar_providers();
+        let follow_ok = show_ag || show_cx;
+        let was_follow_ok = self.overlay.follow_visible.swap(follow_ok, Ordering::SeqCst);
+
+        let should_show = show_bar_cfg && follow_ok && !taskbar::is_fullscreen_active(self.hwnd);
+        if should_show {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                taskbar::snap_bar_to_taskbar(self.hwnd, offset_dip);
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+        } else {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+
+        let needs_refresh = if should_show && (!was_follow_ok || new_fg != prev_fg || !follow_enabled)
+        {
+            let deferred = *self.deferred_refresh.borrow();
+            if deferred {
+                true
+            } else {
+                let now = Utc::now();
+                let snap = self.shared.snapshot.lock().unwrap();
+                let is_stale = |updated_at: Option<chrono::DateTime<Utc>>| match updated_at {
+                    None => true,
+                    Some(ts) => now.signed_duration_since(ts).num_seconds() >= interval_secs as i64,
+                };
+                (show_ag && is_stale(snap.antigravity.updated_at))
+                    || (show_cx && is_stale(snap.codex.updated_at))
+            }
+        } else {
+            false
+        };
+
+        if needs_refresh {
+            *self.deferred_refresh.borrow_mut() = false;
+            trigger_background_refresh(self.hwnd, self.shared.clone(), false);
+        }
+    }
+
     fn handle_menu(&self) {
         let cfg = self.shared.config.lock().unwrap().clone();
         let autostart = config::is_autostart_enabled();
         let Some(action) = tray::show_context_menu(
             self.hwnd,
             cfg.show_taskbar_bar,
+            cfg.follow_foreground_app,
             cfg.show_antigravity,
             cfg.show_codex,
             cfg.show_used_percent,
@@ -566,7 +707,7 @@ impl BarState {
 
         match action {
             MenuAction::Refresh => {
-                trigger_background_refresh(self.hwnd, self.shared.clone());
+                trigger_background_refresh(self.hwnd, self.shared.clone(), true);
             }
             MenuAction::OpenSetupGuide => {
                 self.open_setup_guide();
@@ -578,6 +719,15 @@ impl BarState {
                 c.save();
                 drop(c);
                 self.overlay.enabled.store(now_enabled, Ordering::SeqCst);
+                self.sync_foreground_state();
+            }
+            MenuAction::ToggleFollowForeground => {
+                let mut c = self.shared.config.lock().unwrap();
+                c.follow_foreground_app = !c.follow_foreground_app;
+                c.save();
+                drop(c);
+                self.sync_foreground_state();
+                self.update_tray_and_repaint();
             }
             MenuAction::ToggleAntigravity => {
                 let mut c = self.shared.config.lock().unwrap();
@@ -590,8 +740,9 @@ impl BarState {
                 }
                 c.save();
                 drop(c);
+                self.sync_foreground_state();
                 self.update_tray_and_repaint();
-                trigger_background_refresh(self.hwnd, self.shared.clone());
+                trigger_background_refresh(self.hwnd, self.shared.clone(), false);
             }
             MenuAction::ToggleCodex => {
                 let mut c = self.shared.config.lock().unwrap();
@@ -604,8 +755,9 @@ impl BarState {
                 }
                 c.save();
                 drop(c);
+                self.sync_foreground_state();
                 self.update_tray_and_repaint();
-                trigger_background_refresh(self.hwnd, self.shared.clone());
+                trigger_background_refresh(self.hwnd, self.shared.clone(), false);
             }
             MenuAction::ToggleShowUsed => {
                 let mut c = self.shared.config.lock().unwrap();
@@ -624,7 +776,7 @@ impl BarState {
                 c.demo_mode = !c.demo_mode;
                 c.save();
                 drop(c);
-                trigger_background_refresh(self.hwnd, self.shared.clone());
+                trigger_background_refresh(self.hwnd, self.shared.clone(), true);
             }
             MenuAction::ToggleAutostart => {
                 let _ = config::set_autostart(!autostart);
@@ -711,30 +863,46 @@ unsafe extern "system" fn bar_wnd_proc(
         WM_POWERBROADCAST => {
             let event = wparam.0 as u32;
             if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
-                trigger_background_refresh(hwnd, state.shared.clone());
+                trigger_background_refresh(hwnd, state.shared.clone(), false);
             }
             LRESULT(1)
         }
         WM_TIMER => {
             if wparam.0 == TIMER_REFRESH {
-                // Defer automatic CLI polling while a fullscreen game/app is active
-                // so nothing ever steals focus or causes frame stutters mid-game.
-                if taskbar::is_fullscreen_active(hwnd) {
+                // Defer automatic polling while a fullscreen game/app is active or while
+                // follow mode has hidden the bar (neither desktop app is in the foreground).
+                let follow_hidden = {
+                    let follow = state.shared.config.lock().unwrap().follow_foreground_app;
+                    follow && state.shared.effective_bar_providers() == (false, false)
+                };
+                if taskbar::is_fullscreen_active(hwnd) || follow_hidden {
                     *state.deferred_refresh.borrow_mut() = true;
                 } else {
                     *state.deferred_refresh.borrow_mut() = false;
-                    trigger_background_refresh(hwnd, state.shared.clone());
+                    trigger_background_refresh(hwnd, state.shared.clone(), false);
                 }
             } else if wparam.0 == TIMER_COUNTDOWN_TICK {
-                let _ = InvalidateRect(hwnd, None, false);
+                if IsWindowVisible(hwnd).as_bool() {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 state.refresh_popup_if_visible();
             }
             LRESULT(0)
         }
+        WM_APP_FOREGROUND_CHANGED => {
+            state.sync_foreground_state();
+            LRESULT(0)
+        }
         WM_APP_FULLSCREEN_ENDED => {
             if *state.deferred_refresh.borrow() {
-                *state.deferred_refresh.borrow_mut() = false;
-                trigger_background_refresh(hwnd, state.shared.clone());
+                let follow_hidden = {
+                    let follow = state.shared.config.lock().unwrap().follow_foreground_app;
+                    follow && state.shared.effective_bar_providers() == (false, false)
+                };
+                if !follow_hidden {
+                    *state.deferred_refresh.borrow_mut() = false;
+                    trigger_background_refresh(hwnd, state.shared.clone(), false);
+                }
             }
             LRESULT(0)
         }
@@ -743,7 +911,7 @@ unsafe extern "system" fn bar_wnd_proc(
             LRESULT(0)
         }
         WM_APP_REFRESH_REQUEST => {
-            trigger_background_refresh(hwnd, state.shared.clone());
+            trigger_background_refresh(hwnd, state.shared.clone(), true);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {

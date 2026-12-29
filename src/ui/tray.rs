@@ -29,12 +29,14 @@ const CMD_EXIT: u32 = 107;
 const CMD_OPEN_SETUP: u32 = 108;
 const CMD_TOGGLE_AG: u32 = 109;
 const CMD_TOGGLE_CX: u32 = 110;
+const CMD_TOGGLE_FOLLOW: u32 = 111;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     Refresh,
     OpenSetupGuide,
     ToggleTaskbarBar,
+    ToggleFollowForeground,
     ToggleAntigravity,
     ToggleCodex,
     ToggleShowUsed,
@@ -290,6 +292,7 @@ pub fn remove_tray_icon(hwnd: HWND) {
 pub fn show_context_menu(
     hwnd: HWND,
     show_bar: bool,
+    follow_foreground: bool,
     show_ag: bool,
     show_cx: bool,
     show_used: bool,
@@ -319,6 +322,17 @@ pub fn show_context_menu(
             MF_STRING | if show_bar { MF_CHECKED } else { MF_UNCHECKED },
             CMD_TOGGLE_BAR as usize,
             PCWSTR(to_wide("显示任务栏状态条").as_ptr()),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING
+                | if follow_foreground {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            CMD_TOGGLE_FOLLOW as usize,
+            PCWSTR(to_wide("跟随前台应用自动显示").as_ptr()),
         );
         let _ = AppendMenuW(
             hmenu,
@@ -386,6 +400,7 @@ pub fn show_context_menu(
             CMD_REFRESH => Some(MenuAction::Refresh),
             CMD_OPEN_SETUP => Some(MenuAction::OpenSetupGuide),
             CMD_TOGGLE_BAR => Some(MenuAction::ToggleTaskbarBar),
+            CMD_TOGGLE_FOLLOW => Some(MenuAction::ToggleFollowForeground),
             CMD_TOGGLE_AG => Some(MenuAction::ToggleAntigravity),
             CMD_TOGGLE_CX => Some(MenuAction::ToggleCodex),
             CMD_TOGGLE_USED => Some(MenuAction::ToggleShowUsed),

@@ -9,7 +9,7 @@ mod ui;
 use crate::config::AppConfig;
 use crate::model::QuotaSnapshot;
 use crate::ui::bar_window::{create_bar_window, SharedAppState};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -49,6 +49,7 @@ fn main() {
         snapshot: Mutex::new(QuotaSnapshot::initial()),
         config: Mutex::new(cfg),
         refreshing: AtomicBool::new(false),
+        active_foreground: AtomicU8::new(0),
     });
 
     if let Ok((_hwnd, _overlay)) = create_bar_window(shared, force_setup) {
